@@ -18,6 +18,9 @@ import {
   purgeCuratedInitialGames,
   extractAndNormalizeGamesFromImport,
   mergeAndSaveImportedGames,
+  readJsonFileSafely,
+  extractAndSaveTacticalPlaysFromImport,
+  pickBestMatchFromImport,
 } from '../utils/libraryUtils';
 import { ensureTeamsForMatches, saveRegisteredTeams, getRegisteredTeams } from '../utils/teamStorage';
 import { syncEngine } from '../lib/syncEngine';
@@ -349,65 +352,79 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
     playSound('click', currentGame.settings.soundEnabled);
   };
 
-  const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportJSON = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async event => {
-      try {
-        const text = String(event.target?.result || '').replace(/^\uFEFF/, '').trim();
-        const parsed = JSON.parse(text);
-        const { matches: incomingMatches, teams: incomingTeams } = extractAndNormalizeGamesFromImport(parsed);
+    setImportFeedback({ text: `Leyendo "${file.name}"...`, type: 'success' });
+    try {
+      const parsed = await readJsonFileSafely(file);
+      const { matches: incomingMatches, teams: incomingTeams } = extractAndNormalizeGamesFromImport(parsed);
 
-        if (incomingMatches.length === 0 && incomingTeams.length === 0) {
-          setImportFeedback({ text: 'El archivo JSON no contiene partidos ni equipos con estructura reconocible.', type: 'error' });
+      if (incomingMatches.length === 0 && incomingTeams.length === 0) {
+        const playsCount = extractAndSaveTacticalPlaysFromImport(parsed);
+        if (playsCount > 0) {
+          playSound('score', currentGame.settings.soundEnabled);
+          triggerHaptic('heavy', currentGame.settings.vibrationEnabled);
+          setImportFeedback({
+            text: `¡${playsCount} jugada(s) táctica(s) importada(s) en la Pizarra Táctica!`,
+            type: 'success',
+          });
           return;
         }
-
-        // If teams provided in JSON, save them
-        if (incomingTeams.length > 0) {
-          saveRegisteredTeams(incomingTeams);
-        }
-
-        // Merge incoming matches with existing library so NO previous games are deleted
-        const mergedMatches = mergeAndSaveImportedGames(incomingMatches, library);
-
-        // Ensure every match has a registered team so team cards in Hub and library work properly
-        const { updatedMatches, teams: updatedTeams } = ensureTeamsForMatches(mergedMatches);
-
-        // Save imported matches
-        saveGamesToStorage(updatedMatches);
-        refreshLibrary(updatedMatches);
-        onMatchesUpdated?.(updatedMatches);
-
-        // Push everything immediately to Server and Cloud Firestore!
-        setIsCloudRefreshing(true);
-        await syncEngine.pushAllLocalDataToServer();
-        setIsCloudRefreshing(false);
-
-        playSound('score', currentGame.settings.soundEnabled);
-        triggerHaptic('heavy', currentGame.settings.vibrationEnabled);
-
-        if (incomingMatches.length === 1 && onLoadGame) {
-          const matchToLoad = updatedMatches.find(m => m.id === incomingMatches[0].id) || incomingMatches[0];
-          onLoadGame(matchToLoad);
-          return;
-        }
-
-        setImportFeedback({
-          text: `¡${incomingMatches.length} partidos y ${updatedTeams.length} equipos importados y fusionados con éxito en tu biblioteca y en la nube!`,
-          type: 'success',
-        });
-      } catch (err: any) {
-        setIsCloudRefreshing(false);
-        setImportFeedback({
-          text: 'Error al importar el archivo JSON: ' + (err?.message || 'Formato corrupto'),
-          type: 'error',
-        });
+        setImportFeedback({ text: 'El archivo JSON no contiene partidos ni equipos con estructura reconocible.', type: 'error' });
+        return;
       }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
+
+      // If teams provided in JSON, merge safely with existing teams
+      if (incomingTeams.length > 0) {
+        const existingTeams = getRegisteredTeams();
+        const teamMap = new Map<string, TeamProfile>();
+        existingTeams.forEach(t => teamMap.set(t.id, t));
+        incomingTeams.forEach(t => teamMap.set(t.id, t));
+        saveRegisteredTeams(Array.from(teamMap.values()));
+      }
+
+      // Merge incoming matches with existing library so NO previous games are deleted
+      const mergedMatches = mergeAndSaveImportedGames(incomingMatches, library);
+
+      // Ensure every match has a registered team so team cards in Hub and library work properly
+      const { updatedMatches, teams: updatedTeams } = ensureTeamsForMatches(mergedMatches);
+
+      // Save imported matches
+      saveGamesToStorage(updatedMatches);
+      refreshLibrary(updatedMatches);
+      onMatchesUpdated?.(updatedMatches);
+
+      // Push in background so court/library responds immediately
+      syncEngine.pushAllLocalDataToServer().catch(() => {});
+
+      playSound('score', currentGame.settings.soundEnabled);
+      triggerHaptic('heavy', currentGame.settings.vibrationEnabled);
+
+      const matchToLoad = pickBestMatchFromImport(parsed, incomingMatches, updatedMatches);
+      if (incomingMatches.length === 1 && matchToLoad && onLoadGame) {
+        onLoadGame({
+          ...matchToLoad,
+          updatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      setImportFeedback({
+        text: `¡${incomingMatches.length} partidos y ${updatedTeams.length} equipos importados y fusionados con éxito en tu biblioteca!`,
+        type: 'success',
+      });
+    } catch (err: any) {
+      setIsCloudRefreshing(false);
+      setImportFeedback({
+        text: 'Error al importar el archivo JSON: ' + (err?.message || 'Formato corrupto'),
+        type: 'error',
+      });
+    } finally {
+      if (fileImportRef.current) {
+        fileImportRef.current.value = '';
+      }
+    }
   };
 
   const handleGenerateSeasonAiPlan = async (focusOption = aiFocus) => {
@@ -745,19 +762,19 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
                     <span>Backup JSON</span>
                   </button>
 
-                  <button
-                    onClick={() => fileImportRef.current?.click()}
-                    className="p-1.5 px-2.5 bg-[#0E224A] hover:bg-[#16356E] text-slate-200 border border-[#203a70] rounded-lg flex items-center gap-1 font-semibold"
+                  <label
+                    htmlFor="library-import-json-file-input"
+                    className="p-1.5 px-2.5 bg-[#0E224A] hover:bg-[#16356E] text-slate-200 border border-[#203a70] rounded-lg flex items-center gap-1 font-semibold cursor-pointer select-none"
                     title="Restaurar copia de seguridad JSON"
                   >
                     <Upload className="w-3.5 h-3.5 text-emerald-400" />
                     <span>Importar JSON</span>
-                  </button>
+                  </label>
                   <input
+                    id="library-import-json-file-input"
                     ref={fileImportRef}
                     type="file"
-                    accept=".json,application/json,text/plain"
-                    className="hidden"
+                    className="sr-only"
                     onChange={handleImportJSON}
                   />
                 </div>

@@ -9,6 +9,10 @@ import {
   extractAndNormalizeGamesFromImport,
   mergeAndSaveImportedGames,
   purgeCuratedInitialGames,
+  parseJsonFlexible,
+  readJsonFileSafely,
+  extractAndSaveTacticalPlaysFromImport,
+  pickBestMatchFromImport,
 } from '../utils/libraryUtils';
 import {
   getRegisteredTeams,
@@ -80,6 +84,8 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
   const [importJsonText, setImportJsonText] = useState('');
   const [isImportingJson, setIsImportingJson] = useState(false);
   const [lastImportedMatch, setLastImportedMatch] = useState<Game | null>(null);
+  const [attachedFileName, setAttachedFileName] = useState<string | null>(null);
+  const [isDraggingJson, setIsDraggingJson] = useState(false);
   const jsonFileInputRef = useRef<HTMLInputElement>(null);
 
   // Auto-detected live matches on the local network / server (Zero-QR discovery)
@@ -239,15 +245,24 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
     }
   };
 
-  const handleImportParsedJson = async (parsed: any) => {
+  const handleImportParsedJson = async (parsed: any, fileName?: string) => {
     setIsImportingJson(true);
     setErrorMsg(null);
-    setSuccessMsg(null);
+    setSuccessMsg(fileName ? `Procesando "${fileName}"...` : null);
     try {
       const { matches: incomingMatches, teams: incomingTeams } = extractAndNormalizeGamesFromImport(parsed);
 
       if (incomingMatches.length === 0 && incomingTeams.length === 0) {
-        throw new Error('El archivo JSON no contiene partidos ni equipos reconocibles.');
+        const importedPlaysCount = extractAndSaveTacticalPlaysFromImport(parsed);
+        if (importedPlaysCount > 0) {
+          playSound('score', true);
+          triggerHaptic('heavy', true);
+          setSuccessMsg(
+            `¡Se importaron ${importedPlaysCount} jugada(s) táctica(s) en tu Pizarra Táctica!`
+          );
+          return;
+        }
+        throw new Error('El archivo JSON no contiene partidos, equipos ni jugadas reconocibles.');
       }
 
       // Safely merge incoming teams with existing teams (never overwrite existing teams)
@@ -268,43 +283,10 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
 
       saveAllGamesToStorage(updatedMatches);
 
-      await syncEngine.pushAllLocalDataToServer();
+      // Push to server/cloud in background so UI & court load immediately without waiting 8-20s on slow networks
+      syncEngine.pushAllLocalDataToServer().catch(() => {});
 
-      // Determine the exact primary match to load onto the court / scoreboard:
-      // 1) Explicit wrapper (game / match / partido / currentGame with data)
-      // 2) Single match imported
-      // 3) Most recently updated / played match from the imported bundle
-      const explicitCandidateRaw =
-        parsed?.game ||
-        parsed?.partido ||
-        parsed?.match ||
-        parsed?.currentGame ||
-        parsed?.data?.game ||
-        parsed?.data?.match ||
-        parsed?.data?.currentGame;
-      const explicitId = explicitCandidateRaw?.id || explicitCandidateRaw?.gameId;
-
-      const resolvedImported = incomingMatches.map(
-        im => updatedMatches.find(m => m.id === im.id) || im
-      );
-
-      let matchToLoad: Game | null = null;
-      if (explicitId) {
-        matchToLoad = resolvedImported.find(m => m.id === explicitId) || null;
-      }
-      if (!matchToLoad && resolvedImported.length === 1) {
-        matchToLoad = resolvedImported[0];
-      }
-      if (!matchToLoad && resolvedImported.length > 1) {
-        matchToLoad =
-          [...resolvedImported].sort((a, b) => {
-            const evDiff = (b.events?.length || 0) - (a.events?.length || 0);
-            if (evDiff !== 0) return evDiff;
-            const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-            const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-            return timeB - timeA;
-          })[0] || resolvedImported[0];
-      }
+      const matchToLoad = pickBestMatchFromImport(parsed, incomingMatches, updatedMatches);
 
       setLastImportedMatch(matchToLoad);
       setImportJsonText('');
@@ -314,13 +296,18 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
       onImportCompleted?.(updatedMatches, allUpdatedTeams);
 
       if (matchToLoad) {
+        const stampedToLoad: Game = {
+          ...matchToLoad,
+          updatedAt: new Date().toISOString(),
+        };
+        setLastImportedMatch(stampedToLoad);
         setSuccessMsg(
-          `¡Importación completada! Cargando "${matchToLoad.homeTeamName} vs ${matchToLoad.awayTeamName}" (${matchToLoad.homeScore}-${matchToLoad.awayScore}) en pista...`
+          `¡Importación completada! Cargando "${stampedToLoad.homeTeamName} vs ${stampedToLoad.awayTeamName}" (${stampedToLoad.homeScore}-${stampedToLoad.awayScore}) en pista...`
         );
-        onLoadGame(matchToLoad);
+        onLoadGame(stampedToLoad);
         setTimeout(() => {
           onClose();
-        }, 650);
+        }, 550);
       } else {
         setSuccessMsg(
           `¡Importación completada! ${allUpdatedTeams.length} equipo(s) guardados y sincronizados.`
@@ -333,31 +320,38 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
     }
   };
 
+  const processSelectedJsonFile = async (file: File) => {
+    setIsImportingJson(true);
+    setErrorMsg(null);
+    setAttachedFileName(file.name);
+    setSuccessMsg(`Leyendo "${file.name}"...`);
+    try {
+      const parsed = await readJsonFileSafely(file);
+      await handleImportParsedJson(parsed, file.name);
+    } catch (err: any) {
+      setSuccessMsg(null);
+      setErrorMsg(err?.message || 'El archivo adjunto no es un JSON válido.');
+    } finally {
+      setIsImportingJson(false);
+      if (jsonFileInputRef.current) {
+        jsonFileInputRef.current.value = '';
+      }
+    }
+  };
+
   const handleJsonFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = event => {
-      try {
-        const rawText = String(event.target?.result || '').replace(/^\uFEFF/, '').trim();
-        const parsed = JSON.parse(rawText);
-        handleImportParsedJson(parsed);
-      } catch {
-        setErrorMsg('El archivo seleccionado no es un JSON válido.');
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
+    processSelectedJsonFile(file);
   };
 
   const handleJsonTextImport = () => {
     if (!importJsonText.trim()) return;
     try {
-      const cleanText = importJsonText.replace(/^\uFEFF/, '').trim();
-      const parsed = JSON.parse(cleanText);
+      const parsed = parseJsonFlexible(importJsonText);
       handleImportParsedJson(parsed);
-    } catch {
-      setErrorMsg('El texto pegado no es un JSON válido.');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'El texto pegado no es un JSON válido.');
     }
   };
 
@@ -621,13 +615,30 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
           {/* TAB 3: IMPORTAR JSON */}
           {activeTab === 'import' && (
             <div className="space-y-4">
-              <div className="bg-[#141A29] border border-emerald-500/40 rounded-2xl p-4 sm:p-5 text-center space-y-3">
+              <div
+                onDragOver={e => {
+                  e.preventDefault();
+                  setIsDraggingJson(true);
+                }}
+                onDragLeave={() => setIsDraggingJson(false)}
+                onDrop={e => {
+                  e.preventDefault();
+                  setIsDraggingJson(false);
+                  const droppedFile = e.dataTransfer.files?.[0];
+                  if (droppedFile) {
+                    processSelectedJsonFile(droppedFile);
+                  }
+                }}
+                className={`bg-[#141A29] border-2 rounded-2xl p-4 sm:p-5 text-center space-y-3 transition ${
+                  isDraggingJson ? 'border-emerald-400 bg-emerald-950/30' : 'border-emerald-500/40'
+                }`}
+              >
                 <input
+                  id="sync-pairing-json-file-input"
                   type="file"
                   ref={jsonFileInputRef}
                   onChange={handleJsonFileUpload}
-                  accept=".json,application/json,text/plain"
-                  className="hidden"
+                  className="sr-only"
                 />
                 <div className="w-11 h-11 rounded-2xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-400 flex items-center justify-center mx-auto">
                   <Upload className="w-5 h-5" />
@@ -637,22 +648,27 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
                     Importar Archivo JSON
                   </h3>
                   <p className="text-xs text-gray-400 mt-1">
-                    Compatible con partidos individuales, actas exportadas o copias de seguridad completas de BasketStats. Se fusiona sin borrar tus datos actuales y se sincroniza con la nube.
+                    Adjunta o arrastra aquí un archivo <code>.json</code> (partido individual, Coach Pinety, acta exportada o copia de seguridad). Se carga al instante en pista y se sincroniza sin borrar tus datos.
                   </p>
+                  {attachedFileName && (
+                    <p className="text-[11px] font-mono text-emerald-300 mt-1.5">
+                      Archivo adjunto: <strong>{attachedFileName}</strong>
+                    </p>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  disabled={isImportingJson}
-                  onClick={() => jsonFileInputRef.current?.click()}
-                  className="px-5 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-mono font-black text-xs uppercase rounded-xl shadow-lg flex items-center justify-center gap-2 mx-auto transition active:scale-95 cursor-pointer"
+                <label
+                  htmlFor="sync-pairing-json-file-input"
+                  className={`inline-flex px-5 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-mono font-black text-xs uppercase rounded-xl shadow-lg items-center justify-center gap-2 mx-auto transition active:scale-95 cursor-pointer select-none ${
+                    isImportingJson ? 'opacity-60 pointer-events-none' : ''
+                  }`}
                 >
                   {isImportingJson ? (
                     <RefreshCw className="w-4 h-4 animate-spin" />
                   ) : (
                     <FileJson className="w-4 h-4" />
                   )}
-                  <span>{isImportingJson ? 'Importando...' : 'Seleccionar Archivo .json'}</span>
-                </button>
+                  <span>{isImportingJson ? 'Importando...' : 'Adjuntar / Seleccionar Archivo .json'}</span>
+                </label>
               </div>
 
               <div className="bg-[#141A29] border border-gray-800 rounded-2xl p-4 space-y-2.5">

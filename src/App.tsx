@@ -3913,7 +3913,7 @@ export default function App() {
           setGame(prev => {
             const nextGame: Game = {
               ...loadedGame,
-              updatedAt: loadedGame.updatedAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
               settings: {
                 ...loadedGame.settings,
                 courtMode: prev.settings?.courtMode || Boolean(loadedGame.settings?.courtMode),

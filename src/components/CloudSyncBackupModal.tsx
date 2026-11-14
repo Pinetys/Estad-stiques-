@@ -7,6 +7,10 @@ import {
   purgeCuratedInitialGames,
   extractAndNormalizeGamesFromImport,
   mergeAndSaveImportedGames,
+  parseJsonFlexible,
+  readJsonFileSafely,
+  extractAndSaveTacticalPlaysFromImport,
+  pickBestMatchFromImport,
 } from '../utils/libraryUtils';
 import {
   getRegisteredTeams,
@@ -295,7 +299,17 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
       const { matches: incomingMatches, teams: incomingTeams } = extractAndNormalizeGamesFromImport(parsed);
 
       if (incomingMatches.length === 0 && incomingTeams.length === 0) {
-        throw new Error('El archivo no contiene partidos ni equipos reconocibles.');
+        const playsImported = extractAndSaveTacticalPlaysFromImport(parsed);
+        if (playsImported > 0) {
+          playSound('score', true);
+          triggerHaptic('heavy', true);
+          setStatusMessage({
+            text: `¡${playsImported} jugada(s) táctica(s) importada(s) en la Pizarra Táctica!`,
+            type: 'success',
+          });
+          return;
+        }
+        throw new Error('El archivo no contiene partidos, equipos ni jugadas reconocibles.');
       }
 
       // If teams are provided in backup, merge them safely with existing teams
@@ -319,35 +333,29 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
       // Save imported matches to storage
       saveAllGamesToStorage(updatedMatches);
 
-      // CRITICAL: Push everything directly to both Server and Cloud Firestore!
-      await syncEngine.pushAllLocalDataToServer();
+      // Push to server/cloud in background so UI loads immediately
+      syncEngine.pushAllLocalDataToServer().catch(() => {});
 
-      const explicitCandidateRaw =
-        parsed?.game || parsed?.partido || parsed?.match || parsed?.currentGame;
-      const explicitId = explicitCandidateRaw?.id || explicitCandidateRaw?.gameId;
-      const resolvedImported = incomingMatches.map(
-        im => updatedMatches.find(m => m.id === im.id) || im
-      );
-      const matchToLoad =
-        (explicitId ? resolvedImported.find(m => m.id === explicitId) : null) ||
-        resolvedImported[0] ||
-        null;
+      const matchToLoad = pickBestMatchFromImport(parsed, incomingMatches, updatedMatches);
 
       playSound('score', true);
       triggerHaptic('heavy', true);
 
       setStatusMessage({
-        text: `¡${updatedMatches.length} partidos y ${allUpdatedTeams.length} equipos importados, validados y grabados en la nube con éxito!`,
+        text: `¡${updatedMatches.length} partidos y ${allUpdatedTeams.length} equipos importados y grabados con éxito!`,
         type: 'success',
       });
 
       if (matchToLoad && onLoadGame) {
-        onLoadGame(matchToLoad);
+        onLoadGame({
+          ...matchToLoad,
+          updatedAt: new Date().toISOString(),
+        });
       }
 
       setTimeout(() => {
         onRestoreCompleted();
-      }, 900);
+      }, 650);
     } catch (err: any) {
       setStatusMessage({
         text: `Error al restaurar: ${err.message || 'Datos corruptos'}`,
@@ -356,36 +364,34 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = event => {
-      try {
-        const text = String(event.target?.result || '').replace(/^\uFEFF/, '').trim();
-        const parsed = JSON.parse(text);
-        handleRestoreFromParsed(parsed);
-      } catch {
-        setStatusMessage({
-          text: 'El archivo subido no es un JSON válido.',
-          type: 'error',
-        });
+    setStatusMessage({ text: `Leyendo "${file.name}"...`, type: 'success' });
+    try {
+      const parsed = await readJsonFileSafely(file);
+      await handleRestoreFromParsed(parsed);
+    } catch (err: any) {
+      setStatusMessage({
+        text: err?.message || 'El archivo subido no es un JSON válido.',
+        type: 'error',
+      });
+    } finally {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
       }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
+    }
   };
 
   const handleTextRestore = () => {
     if (!importJsonText.trim()) return;
     try {
-      const clean = importJsonText.replace(/^\uFEFF/, '').trim();
-      const parsed = JSON.parse(clean);
+      const parsed = parseJsonFlexible(importJsonText);
       handleRestoreFromParsed(parsed);
-    } catch {
+    } catch (err: any) {
       setStatusMessage({
-        text: 'El texto introducido no es un JSON válido.',
+        text: err?.message || 'El texto introducido no es un JSON válido.',
         type: 'error',
       });
     }
@@ -804,13 +810,31 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
 
           {activeSubTab === 'import' && (
             <div className="space-y-3.5">
-              <div className="bg-[#161820] p-4 rounded-xl border border-gray-800 text-center space-y-2">
+              <div
+                onDragOver={e => e.preventDefault()}
+                onDrop={e => {
+                  e.preventDefault();
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) {
+                    setStatusMessage({ text: `Leyendo "${file.name}"...`, type: 'success' });
+                    readJsonFileSafely(file)
+                      .then(parsed => handleRestoreFromParsed(parsed))
+                      .catch((err: any) =>
+                        setStatusMessage({
+                          text: err?.message || 'El archivo subido no es un JSON válido.',
+                          type: 'error',
+                        })
+                      );
+                  }
+                }}
+                className="bg-[#161820] p-4 rounded-xl border border-gray-800 text-center space-y-2"
+              >
                 <input
+                  id="cloud-backup-json-file-input"
                   type="file"
                   ref={fileInputRef}
                   onChange={handleFileUpload}
-                  accept=".json,application/json,text/plain"
-                  className="hidden"
+                  className="sr-only"
                 />
                 <div className="w-10 h-10 rounded-full bg-cyan-600/20 border border-cyan-500/40 text-cyan-400 flex items-center justify-center mx-auto">
                   <Upload className="w-5 h-5" />
@@ -818,16 +842,15 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
                 <div>
                   <h4 className="text-xs font-bold text-white uppercase">Cargar archivo de Respaldo</h4>
                   <p className="text-[11px] text-gray-400 mt-0.5">
-                    Selecciona un archivo JSON generado previamente con BasketStats
+                    Adjunta o arrastra aquí un archivo JSON generado previamente con BasketStats
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white font-mono font-bold text-xs uppercase rounded-lg shadow transition"
+                <label
+                  htmlFor="cloud-backup-json-file-input"
+                  className="inline-flex px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white font-mono font-bold text-xs uppercase rounded-lg shadow transition cursor-pointer select-none"
                 >
                   Seleccionar Archivo JSON
-                </button>
+                </label>
               </div>
 
               <div className="space-y-1.5">

@@ -86,8 +86,144 @@ export function parsePlayerQuarterSeconds(rawQuarterSecs: any, totalMinutesSecon
 }
 
 /**
+ * Safely parse JSON text from attached files or clipboard (handles UTF-8 BOM, markdown code fences, and trailing text).
+ */
+export function parseJsonFlexible(rawText: string): any {
+  const cleaned = String(rawText || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\u0000/g, '')
+    .trim();
+
+  if (!cleaned) {
+    throw new Error('El archivo está vacío o no contiene texto.');
+  }
+
+  if (cleaned.startsWith('%PDF-')) {
+    throw new Error('Has adjuntado un archivo PDF. Aquí debes seleccionar un archivo .json.');
+  }
+
+  // Direct parse first
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Strip markdown fences ```json ... ```
+    const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch && fenceMatch[1]) {
+      try {
+        return JSON.parse(fenceMatch[1].trim());
+      } catch {}
+    }
+
+    // Try extracting the outermost JSON object or array
+    const firstObj = cleaned.indexOf('{');
+    const lastObj = cleaned.lastIndexOf('}');
+    const firstArr = cleaned.indexOf('[');
+    const lastArr = cleaned.lastIndexOf(']');
+
+    const startObjValid = firstObj !== -1 && lastObj > firstObj;
+    const startArrValid = firstArr !== -1 && lastArr > firstArr;
+
+    if (startObjValid && (!startArrValid || firstObj < firstArr)) {
+      try {
+        return JSON.parse(cleaned.slice(firstObj, lastObj + 1));
+      } catch {}
+    }
+    if (startArrValid) {
+      try {
+        return JSON.parse(cleaned.slice(firstArr, lastArr + 1));
+      } catch {}
+    }
+
+    throw new Error('El contenido no tiene un formato JSON válido.');
+  }
+}
+
+/**
+ * Safely read and parse an uploaded File object across desktop, iOS Safari, and Android tablets.
+ */
+export async function readJsonFileSafely(file: File): Promise<any> {
+  if (!file) {
+    throw new Error('No se ha seleccionado ningún archivo.');
+  }
+
+  let rawText = '';
+  if (typeof file.text === 'function') {
+    try {
+      rawText = await file.text();
+    } catch {
+      rawText = '';
+    }
+  }
+
+  if (!rawText) {
+    rawText = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = ev => resolve(String(ev.target?.result || ''));
+      reader.onerror = () => reject(new Error('No se pudo leer el archivo desde el dispositivo.'));
+      reader.readAsText(file, 'UTF-8');
+    });
+  }
+
+  return parseJsonFlexible(rawText);
+}
+
+/**
+ * Import tactical plays if the user attaches a Pizarra Táctica JSON export.
+ */
+export function extractAndSaveTacticalPlaysFromImport(parsed: any): number {
+  const candidates = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.plays)
+    ? parsed.plays
+    : Array.isArray(parsed?.jugadasTacticas)
+    ? parsed.jugadasTacticas
+    : [];
+
+  const validPlays = candidates.filter(
+    (p: any) => p && typeof p === 'object' && Array.isArray(p.frames) && p.frames.length > 0
+  );
+  if (validPlays.length === 0) return 0;
+
+  try {
+    const STORAGE_KEY = 'basketstats_tactical_plays_v2';
+    const rawExisting = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('basketstats_tactical_plays');
+    const existing = rawExisting ? JSON.parse(rawExisting) : [];
+    const existingList = Array.isArray(existing) ? existing : [];
+    const map = new Map<string, any>();
+    existingList.forEach((pl: any) => {
+      if (pl && pl.id) map.set(pl.id, pl);
+    });
+    validPlays.forEach((pl: any, idx: number) => {
+      const id = String(pl.id || `play-imp-${Date.now()}-${idx}`);
+      map.set(id, { ...pl, id });
+    });
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(map.values())));
+    return validPlays.length;
+  } catch {
+    return 0;
+  }
+}
+
+function extractTeamFieldString(val: any): string {
+  if (!val) return '';
+  if (typeof val === 'string' || typeof val === 'number') return String(val).trim();
+  if (typeof val === 'object') {
+    const candidate = val.name || val.nombre || val.teamName || val.title || val.club;
+    return candidate ? String(candidate).trim() : '';
+  }
+  return '';
+}
+
+function parseScoreStringPair(val: any): { home?: number; away?: number } {
+  if (typeof val !== 'string') return {};
+  const m = val.trim().match(/^(\d{1,3})\s*[-:/]\s*(\d{1,3})$/);
+  if (!m) return {};
+  return { home: Number(m[1]), away: Number(m[2]) };
+}
+
+/**
  * Robust JSON Validator and Normalizer for Game objects.
- * Handles legacy backups, different field names, Spanish/English aliases, and missing properties safely.
+ * Handles legacy backups, different field names, Spanish/English aliases, nested objects, and missing properties safely.
  */
 export function validateAndNormalizeGame(raw: any): Game | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -101,6 +237,7 @@ export function validateAndNormalizeGame(raw: any): Game | null {
     raw.equipoLocal ||
     raw.equipoVisitante ||
     raw.local ||
+    raw.visitante ||
     raw.rival ||
     raw.opponent ||
     (raw.title && typeof raw.title === 'string' && (raw.title.includes('vs') || raw.title.includes('VS') || raw.title.includes(' - ') || raw.title.includes('Jornada') || raw.title.includes('Partido'))) ||
@@ -113,22 +250,39 @@ export function validateAndNormalizeGame(raw: any): Game | null {
     raw.awayScore !== undefined ||
     raw.scoreUs !== undefined ||
     raw.scoreThem !== undefined ||
+    raw.puntosLocal !== undefined ||
+    raw.puntosVisitante !== undefined ||
     raw.marcador ||
+    raw.resultado ||
     raw.score ||
-    raw.currentQuarter !== undefined
+    raw.currentQuarter !== undefined ||
+    (Array.isArray(raw.players) && (raw.rival || raw.opponent || raw.category || raw.categoria || raw.date || raw.fecha))
   );
   if (!hasGameIndicators) return null;
 
   const rawId = raw.id || raw.gameId || raw._id || raw.matchId;
-  const homeName = String(
-    raw.homeTeamName || raw.homeTeam || raw.equipoLocal || raw.local || raw.teamName || raw.home || (raw.scoreUs !== undefined ? 'Brafa' : 'Equipo Local')
-  ).trim();
-  const awayName = String(
-    raw.awayTeamName || raw.awayTeam || raw.equipoVisitante || raw.visitante || raw.rival || raw.opponent || raw.away || 'Rival'
-  ).trim();
+  const homeName =
+    extractTeamFieldString(raw.homeTeamName) ||
+    extractTeamFieldString(raw.homeTeam) ||
+    extractTeamFieldString(raw.equipoLocal) ||
+    extractTeamFieldString(raw.local) ||
+    extractTeamFieldString(raw.home) ||
+    extractTeamFieldString(raw.teamName) ||
+    extractTeamFieldString(raw.club) ||
+    (raw.scoreUs !== undefined ? 'Brafa' : 'Equipo Local');
+
+  const awayName =
+    extractTeamFieldString(raw.awayTeamName) ||
+    extractTeamFieldString(raw.awayTeam) ||
+    extractTeamFieldString(raw.equipoVisitante) ||
+    extractTeamFieldString(raw.visitante) ||
+    extractTeamFieldString(raw.rival) ||
+    extractTeamFieldString(raw.opponent) ||
+    extractTeamFieldString(raw.away) ||
+    'Rival';
 
   // If no valid team names could be determined and no title and no id, reject
-  if ((!homeName || homeName === 'Equipo Local') && (!awayName || awayName === 'Rival') && !raw.title && !rawId && !raw.events) {
+  if ((!homeName || homeName === 'Equipo Local') && (!awayName || awayName === 'Rival') && !raw.title && !rawId && !raw.events && !raw.players) {
     return null;
   }
 
@@ -225,22 +379,39 @@ export function validateAndNormalizeGame(raw: any): Game | null {
     };
   });
 
-  // Safe numerical scores (with fallback calculation from events & Pinety scoreUs/scoreThem)
+  // Safe numerical scores (with fallback calculation from events, nested objects, string scores, & Pinety scoreUs/scoreThem)
+  const stringScorePair =
+    parseScoreStringPair(raw.marcador).home !== undefined
+      ? parseScoreStringPair(raw.marcador)
+      : parseScoreStringPair(raw.resultado).home !== undefined
+      ? parseScoreStringPair(raw.resultado)
+      : parseScoreStringPair(raw.score);
+
   let homeScore = Number(
     raw.homeScore ??
     raw.scoreHome ??
     raw.scoreUs ??
     raw.pointsHome ??
-    (raw.score && typeof raw.score === 'object' ? raw.score.home : undefined) ??
-    (raw.marcador && typeof raw.marcador === 'object' ? raw.marcador.local : undefined)
+    raw.puntosLocal ??
+    (raw.homeTeam && typeof raw.homeTeam === 'object' ? raw.homeTeam.score ?? raw.homeTeam.puntos : undefined) ??
+    (raw.home && typeof raw.home === 'object' ? raw.home.score ?? raw.home.puntos : undefined) ??
+    (raw.local && typeof raw.local === 'object' ? raw.local.score ?? raw.local.puntos : undefined) ??
+    (raw.score && typeof raw.score === 'object' ? raw.score.home ?? raw.score.local : undefined) ??
+    (raw.marcador && typeof raw.marcador === 'object' ? raw.marcador.local ?? raw.marcador.home : undefined) ??
+    stringScorePair.home
   );
   let awayScore = Number(
     raw.awayScore ??
     raw.scoreAway ??
     raw.scoreThem ??
     raw.pointsAway ??
-    (raw.score && typeof raw.score === 'object' ? raw.score.away : undefined) ??
-    (raw.marcador && typeof raw.marcador === 'object' ? raw.marcador.visitante : undefined)
+    raw.puntosVisitante ??
+    (raw.awayTeam && typeof raw.awayTeam === 'object' ? raw.awayTeam.score ?? raw.awayTeam.puntos : undefined) ??
+    (raw.away && typeof raw.away === 'object' ? raw.away.score ?? raw.away.puntos : undefined) ??
+    (raw.visitante && typeof raw.visitante === 'object' ? raw.visitante.score ?? raw.visitante.puntos : undefined) ??
+    (raw.score && typeof raw.score === 'object' ? raw.score.away ?? raw.score.visitante : undefined) ??
+    (raw.marcador && typeof raw.marcador === 'object' ? raw.marcador.visitante ?? raw.marcador.away : undefined) ??
+    stringScorePair.away
   );
 
   // If score is NaN or 0 but we have events with points, calculate score from events
@@ -279,6 +450,16 @@ export function validateAndNormalizeGame(raw: any): Game | null {
     ? raw.homePlayers
     : Array.isArray(raw.jugadores)
     ? raw.jugadores
+    : Array.isArray(raw.stats)
+    ? raw.stats
+    : Array.isArray(raw.boxscore)
+    ? raw.boxscore
+    : Array.isArray(raw.estadisticas)
+    ? raw.estadisticas
+    : Array.isArray(raw.homeTeam?.players)
+    ? raw.homeTeam.players
+    : Array.isArray(raw.local?.jugadores)
+    ? raw.local.jugadores
     : [];
 
   const foulOutLimit = Number.isFinite(Number(raw.settings?.foulOutLimit)) ? Number(raw.settings.foulOutLimit) : 5;
@@ -291,14 +472,17 @@ export function validateAndNormalizeGame(raw: any): Game | null {
     const name = String(p.name || p.playerName || p.nombre || `Jugador #${pNumber}`).trim();
     const position = ['B', 'E', 'A', 'AP', 'P'].includes(p.position) ? p.position : 'B';
     const foulsCount = Math.max(0, Number.isFinite(Number(p.foulsCount ?? p.fouls ?? p.faltas)) ? Number(p.foulsCount ?? p.fouls ?? p.faltas) : 0);
+    const minValueRaw = p.minutes ?? p.minutos ?? p.playingTime;
+    const minAsNumeric =
+      typeof minValueRaw === 'number'
+        ? minValueRaw
+        : typeof minValueRaw === 'string' && /^\d+(\.\d+)?$/.test(minValueRaw.trim())
+        ? Number(minValueRaw.trim())
+        : undefined;
     const rawMinutes =
       p.minutesPlayedSeconds ??
       p.secondsPlayed ??
-      (p.minutes !== undefined && typeof p.minutes === 'number'
-        ? p.minutes * 60
-        : p.minutos !== undefined && typeof p.minutos === 'number'
-        ? p.minutos * 60
-        : p.minutos ?? p.minutes ?? p.playingTime);
+      (minAsNumeric !== undefined ? Math.round(minAsNumeric * 60) : minValueRaw);
     const minutesPlayedSeconds = parsePlayerMinutesPlayedSeconds(rawMinutes, p.quarterSeconds);
     const quarterSeconds = parsePlayerQuarterSeconds(p.quarterSeconds, minutesPlayedSeconds);
 
@@ -443,6 +627,12 @@ export function validateAndNormalizeGame(raw: any): Game | null {
           scoreSnapshot: { home: synHomeScore, away: synAwayScore },
         });
       }
+    }
+
+    if (homeScore === 0 && synHomeScore > 0) homeScore = synHomeScore;
+    if (awayScore === 0 && synAwayScore > 0) awayScore = synAwayScore;
+    if (status === 'setup' && (homeScore > 0 || awayScore > 0 || events.length > 0)) {
+      status = 'finished';
     }
   }
 
@@ -643,25 +833,45 @@ export function extractAndNormalizeGamesFromImport(parsed: any): {
   let rawMatches: any[] = [];
   let rawTeams: any[] = [];
 
-  const inspectObject = (obj: any) => {
-    if (!obj || typeof obj !== 'object') return;
+  const pushCollectionValues = (val: any, target: any[]) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      target.push(...val);
+    } else if (typeof val === 'object') {
+      Object.values(val).forEach(entry => {
+        if (entry && typeof entry === 'object') target.push(entry);
+      });
+    }
+  };
 
-    // Check matches / games arrays
-    if (Array.isArray(obj.matches)) rawMatches.push(...obj.matches);
-    if (Array.isArray(obj.games)) rawMatches.push(...obj.games);
-    if (Array.isArray(obj.partidos)) rawMatches.push(...obj.partidos);
-    if (Array.isArray(obj.encuentros)) rawMatches.push(...obj.encuentros);
-    if (Array.isArray(obj.items)) rawMatches.push(...obj.items);
+  const inspectObject = (obj: any, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 4) return;
+
+    // Check matches / games arrays or ID-keyed object dictionaries (like server_sync_db.json)
+    pushCollectionValues(obj.matches, rawMatches);
+    pushCollectionValues(obj.games, rawMatches);
+    pushCollectionValues(obj.partidos, rawMatches);
+    pushCollectionValues(obj.encuentros, rawMatches);
+    pushCollectionValues(obj.historial, rawMatches);
+    pushCollectionValues(obj.library, rawMatches);
+    pushCollectionValues(obj.items, rawMatches);
 
     // Check single match wrappers
     if (obj.currentGame && typeof obj.currentGame === 'object') rawMatches.push(obj.currentGame);
+    if (obj.activeMatch && typeof obj.activeMatch === 'object') rawMatches.push(obj.activeMatch);
     if (obj.game && typeof obj.game === 'object') rawMatches.push(obj.game);
     if (obj.partido && typeof obj.partido === 'object') rawMatches.push(obj.partido);
     if (obj.match && typeof obj.match === 'object') rawMatches.push(obj.match);
 
-    // Check teams arrays
-    if (Array.isArray(obj.teams)) rawTeams.push(...obj.teams);
-    if (Array.isArray(obj.equipos)) rawTeams.push(...obj.equipos);
+    // Check teams arrays or dictionaries
+    pushCollectionValues(obj.teams, rawTeams);
+    pushCollectionValues(obj.equipos, rawTeams);
+    if (obj.team && typeof obj.team === 'object' && (obj.team.roster || obj.team.plantilla || obj.team.name || obj.team.nombre)) {
+      rawTeams.push(obj.team);
+    }
+    if (obj.equipo && typeof obj.equipo === 'object' && (obj.equipo.roster || obj.equipo.plantilla || obj.equipo.name || obj.equipo.nombre)) {
+      rawTeams.push(obj.equipo);
+    }
 
     // If obj itself looks like a single match:
     const looksLikeGame = Boolean(
@@ -672,6 +882,7 @@ export function extractAndNormalizeGamesFromImport(parsed: any): {
       obj.equipoLocal ||
       obj.equipoVisitante ||
       obj.local ||
+      obj.visitante ||
       obj.rival ||
       obj.opponent ||
       obj.events ||
@@ -684,8 +895,12 @@ export function extractAndNormalizeGamesFromImport(parsed: any): {
       obj.awayScore !== undefined ||
       obj.scoreUs !== undefined ||
       obj.scoreThem !== undefined ||
+      obj.puntosLocal !== undefined ||
+      obj.puntosVisitante !== undefined ||
       obj.currentQuarter !== undefined ||
       obj.marcador ||
+      obj.resultado ||
+      (Array.isArray(obj.players) && (obj.rival || obj.opponent || obj.category || obj.categoria || obj.date || obj.fecha)) ||
       (obj.title && typeof obj.title === 'string' && (obj.title.includes('vs') || obj.title.includes('VS') || obj.title.includes(' - ') || obj.title.includes('Jornada') || obj.title.includes('Partido')))
     );
 
@@ -696,12 +911,17 @@ export function extractAndNormalizeGamesFromImport(parsed: any): {
 
     if (looksLikeTeam) {
       rawTeams.push(obj);
-    } else if (looksLikeGame) {
+    } else if (looksLikeGame && rawMatches.length === 0) {
       rawMatches.push(obj);
-    } else if (obj.data && typeof obj.data === 'object') {
-      inspectObject(obj.data);
-    } else if (obj.payload && typeof obj.payload === 'object') {
-      inspectObject(obj.payload);
+    } else if (looksLikeGame && obj.id && !obj.matches && !obj.games) {
+      rawMatches.push(obj);
+    }
+
+    // Recurse into common nested envelope keys if nothing found yet or nested containers exist
+    for (const key of ['data', 'payload', 'backup', 'export', 'body', 'result', 'datos']) {
+      if (obj[key] && typeof obj[key] === 'object') {
+        inspectObject(obj[key], depth + 1);
+      }
     }
   };
 
@@ -790,6 +1010,72 @@ export function extractAndNormalizeGamesFromImport(parsed: any): {
   });
 
   return { matches: validMatches, teams: validTeams };
+}
+
+/**
+ * Picks the best match from an imported JSON payload to load immediately on the court/scoreboard.
+ */
+export function pickBestMatchFromImport(
+  parsed: any,
+  incomingMatches: Game[],
+  updatedMatches: Game[]
+): Game | null {
+  if (!incomingMatches || incomingMatches.length === 0) return null;
+
+  const resolvedImported = incomingMatches.map(
+    im => updatedMatches.find(m => m.id === im.id) || im
+  );
+
+  // Explicit single-match wrappers (not an empty currentGame inside a multi-match backup)
+  const explicitMatchCandidate =
+    parsed?.game ||
+    parsed?.partido ||
+    parsed?.match ||
+    parsed?.data?.game ||
+    parsed?.data?.partido ||
+    parsed?.data?.match;
+
+  const explicitId = explicitMatchCandidate?.id || explicitMatchCandidate?.gameId || explicitMatchCandidate?.matchId;
+  if (explicitId) {
+    const found = resolvedImported.find(m => m.id === explicitId);
+    if (found) return found;
+  }
+
+  // Only prioritize currentGame if it actually has recorded plays/points or is the only match
+  const currentGameCand = parsed?.currentGame || parsed?.activeMatch || parsed?.data?.currentGame;
+  const currentGameId = currentGameCand?.id || currentGameCand?.gameId;
+  if (currentGameId) {
+    const foundCurrent = resolvedImported.find(m => m.id === currentGameId);
+    if (
+      foundCurrent &&
+      ((foundCurrent.events?.length || 0) > 0 || (foundCurrent.homeScore || 0) > 0 || (foundCurrent.awayScore || 0) > 0)
+    ) {
+      return foundCurrent;
+    }
+  }
+
+  if (resolvedImported.length === 1) {
+    return resolvedImported[0];
+  }
+
+  // Prefer live match with data, otherwise richest match (events -> score -> updatedAt)
+  return (
+    [...resolvedImported].sort((a, b) => {
+      const aLiveBonus = a.status === 'live' && ((a.events?.length || 0) > 0 || a.homeScore > 0 || a.awayScore > 0) ? 1 : 0;
+      const bLiveBonus = b.status === 'live' && ((b.events?.length || 0) > 0 || b.homeScore > 0 || b.awayScore > 0) ? 1 : 0;
+      if (aLiveBonus !== bLiveBonus) return bLiveBonus - aLiveBonus;
+
+      const evDiff = (b.events?.length || 0) - (a.events?.length || 0);
+      if (evDiff !== 0) return evDiff;
+
+      const scoreDiff = (b.homeScore + b.awayScore) - (a.homeScore + a.awayScore);
+      if (scoreDiff !== 0) return scoreDiff;
+
+      const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+      const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+      return timeB - timeA;
+    })[0] || resolvedImported[0]
+  );
 }
 
 /**
