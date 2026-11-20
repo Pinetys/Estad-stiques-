@@ -347,9 +347,24 @@ export const TeamSelectorModal: React.FC<TeamSelectorModalProps> = ({
                   {displayedTeams.map(team => {
                     const isActive = team.id === activeTeamId;
                     const matches = getTeamMatches(team.id);
+                    const finishedMatches = matches.filter(m => m.status === 'finished');
                     const pendingMatches = getTeamPendingMatches(team.id);
-                    const wins = matches.filter(m => m.homeScore > m.awayScore).length;
-                    const losses = matches.filter(m => m.awayScore > m.homeScore).length;
+                    const tName = team.name.toLowerCase().trim();
+                    const isTeamHome = (m: Game) => {
+                      const homeMatches = (m.homeTeamName || '').toLowerCase().trim() === tName;
+                      const awayMatches = (m.awayTeamName || '').toLowerCase().trim() === tName;
+                      if (homeMatches) return true;
+                      if (awayMatches) return false;
+                      return m.teamId === team.id;
+                    };
+                    const wins = finishedMatches.filter(m => {
+                      const isH = isTeamHome(m);
+                      return (isH ? m.homeScore : m.awayScore) > (isH ? m.awayScore : m.homeScore);
+                    }).length;
+                    const losses = finishedMatches.filter(m => {
+                      const isH = isTeamHome(m);
+                      return (isH ? m.homeScore : m.awayScore) < (isH ? m.awayScore : m.homeScore);
+                    }).length;
 
                     return (
                       <div
@@ -829,8 +844,23 @@ export const TeamSelectorModal: React.FC<TeamSelectorModalProps> = ({
             {/* Sub-header stats */}
             {(() => {
               const teamMatches = getTeamMatches(selectedTeamForMatches.id, libraryGames);
-              const wins = teamMatches.filter(m => m.homeScore > m.awayScore).length;
-              const losses = teamMatches.filter(m => m.homeScore < m.awayScore).length;
+              const tName = selectedTeamForMatches.name.toLowerCase().trim();
+              const isSelectedTeamHome = (m: Game) => {
+                const homeMatches = (m.homeTeamName || '').toLowerCase().trim() === tName;
+                const awayMatches = (m.awayTeamName || '').toLowerCase().trim() === tName;
+                if (homeMatches) return true;
+                if (awayMatches) return false;
+                return m.teamId === selectedTeamForMatches.id;
+              };
+              const finishedMatches = teamMatches.filter(m => m.status === 'finished');
+              const wins = finishedMatches.filter(m => {
+                const isH = isSelectedTeamHome(m);
+                return (isH ? m.homeScore : m.awayScore) > (isH ? m.awayScore : m.homeScore);
+              }).length;
+              const losses = finishedMatches.filter(m => {
+                const isH = isSelectedTeamHome(m);
+                return (isH ? m.homeScore : m.awayScore) < (isH ? m.awayScore : m.homeScore);
+              }).length;
 
               return (
                 <>
@@ -854,12 +884,13 @@ export const TeamSelectorModal: React.FC<TeamSelectorModalProps> = ({
                       </div>
                     ) : (
                       teamMatches.map(match => {
-                        const isHome = match.homeTeamName.toLowerCase().trim() === selectedTeamForMatches.name.toLowerCase().trim();
+                        const isHome = isSelectedTeamHome(match);
                         const myScore = isHome ? match.homeScore : match.awayScore;
                         const oppScore = isHome ? match.awayScore : match.homeScore;
                         const oppName = isHome ? match.awayTeamName : match.homeTeamName;
-                        const isWin = myScore > oppScore;
-                        const isTie = myScore === oppScore;
+                        const isFinished = match.status === 'finished';
+                        const isWin = isFinished && myScore > oppScore;
+                        const isTie = isFinished && myScore === oppScore;
 
                         return (
                           <div
@@ -870,14 +901,16 @@ export const TeamSelectorModal: React.FC<TeamSelectorModalProps> = ({
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span
                                   className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
-                                    isWin
+                                    !isFinished
+                                      ? 'bg-amber-950/80 text-amber-300 border border-amber-500/40'
+                                      : isWin
                                       ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-600/40'
                                       : isTie
                                       ? 'bg-[#071328] text-slate-300 border border-[#203a70]'
                                       : 'bg-rose-950/80 text-rose-300 border border-rose-600/40'
                                   }`}
                                 >
-                                  {isWin ? 'Victoria' : isTie ? 'Empate' : 'Derrota'}
+                                  {!isFinished ? 'En Juego' : isWin ? 'Victoria' : isTie ? 'Empate' : 'Derrota'}
                                 </span>
                                 <span className="text-xs font-bold text-white">vs {oppName}</span>
                                 <span className="text-xs font-mono font-bold text-orange-400 bg-neutral-900 px-2 py-0.5 rounded border border-gray-800">

@@ -277,10 +277,14 @@ export const NewGameModal: React.FC<NewGameModalProps> = ({
     setAwayTeamMode(tempMode);
 
     const targetNewHome = availableTeams.find(t => t.name.toLowerCase() === awayTeam.toLowerCase());
-    if (targetNewHome && targetNewHome.roster && targetNewHome.roster.length > 0) {
-      const cloned = JSON.parse(JSON.stringify(targetNewHome.roster));
-      setCurrentRoster(cloned);
-      setAttendingPlayerIds(cloned.map((p: Player) => p.id));
+    if (targetNewHome) {
+      setHomeTeamMode('recorded');
+      setSelectedHomeTeamId(targetNewHome.id);
+      if (targetNewHome.roster && targetNewHome.roster.length > 0) {
+        const cloned = JSON.parse(JSON.stringify(targetNewHome.roster));
+        setCurrentRoster(cloned);
+        setAttendingPlayerIds(cloned.map((p: Player) => p.id));
+      }
     }
   };
 
@@ -421,6 +425,18 @@ export const NewGameModal: React.FC<NewGameModalProps> = ({
         upsertTeamProfile(newTeamProfile);
       }
       homeTeamIdToUse = newTeamProfile.id;
+    } else if (homeTeam.trim()) {
+      const homeLower = homeTeam.trim().toLowerCase();
+      const matched =
+        availableTeams.find(
+          t =>
+            t.name.toLowerCase().trim() === homeLower &&
+            (!newHomeCategory.trim() ||
+              (t.category || '').toLowerCase().trim() === newHomeCategory.trim().toLowerCase())
+        ) || availableTeams.find(t => t.name.toLowerCase().trim() === homeLower);
+      if (matched) {
+        homeTeamIdToUse = matched.id;
+      }
     }
 
     // If away team requested to be saved as recorded opponent

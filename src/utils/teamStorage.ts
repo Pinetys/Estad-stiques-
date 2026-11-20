@@ -405,20 +405,63 @@ export function deleteTeamProfile(teamId: string): TeamProfile[] {
 /**
  * Filter all saved matches for a specific team reliably and in sync with the general library.
  */
-export function getTeamMatches(teamIdOrName: string, customMatches?: Game[]): Game[] {
-  const allMatches = customMatches || getSavedGamesFromStorage();
+export function getTeamMatches(
+  teamIdOrName: string,
+  customMatches?: Game[],
+  currentGame?: Game
+): Game[] {
+  const baseMatches = customMatches || getSavedGamesFromStorage();
   const teams = getRegisteredTeams();
-  const team = teams.find(t => t.id === teamIdOrName || t.name.toLowerCase().trim() === teamIdOrName.toLowerCase().trim());
+  const team = teams.find(
+    t => t.id === teamIdOrName || t.name.toLowerCase().trim() === teamIdOrName.toLowerCase().trim()
+  );
   if (!team) return [];
 
-  return allMatches.filter(g => {
-    if (isDemoGame(g)) return false;
-    return isGameForTeam(g, team, teams);
-  }).sort((a, b) => {
-    const timeA = a.events?.[0]?.timestamp || (a.date ? new Date(a.date).getTime() : 0);
-    const timeB = b.events?.[0]?.timestamp || (b.date ? new Date(b.date).getTime() : 0);
-    return timeB - timeA;
-  });
+  const allMatches = [...baseMatches];
+  if (currentGame && currentGame.id && !isDemoGame(currentGame)) {
+    const initialSecs = (currentGame.settings?.quarterDurationMinutes || 10) * 60;
+    const curMins = (currentGame.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+    const hasContent =
+      currentGame.status === 'finished' ||
+      (currentGame.events?.length || 0) > 0 ||
+      (currentGame.homeScore || 0) > 0 ||
+      (currentGame.awayScore || 0) > 0 ||
+      (currentGame.currentQuarter || 1) > 1 ||
+      curMins > 0 ||
+      currentGame.currentSecondsRemaining < initialSecs;
+    if (hasContent) {
+      const idx = allMatches.findIndex(m => m.id === currentGame.id);
+      if (idx >= 0) {
+        const existing = allMatches[idx];
+        const curEvents = currentGame.events?.length || 0;
+        const exEvents = existing.events?.length || 0;
+        const curUpdated = currentGame.updatedAt ? new Date(currentGame.updatedAt).getTime() : 0;
+        const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const exMins = (existing.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+        if (
+          (currentGame.status === 'finished' && existing.status !== 'finished') ||
+          curUpdated > exUpdated ||
+          (curEvents > exEvents && (!exUpdated || curUpdated >= exUpdated)) ||
+          (curEvents === exEvents && (curMins > exMins || currentGame.currentSecondsRemaining < existing.currentSecondsRemaining))
+        ) {
+          allMatches[idx] = currentGame;
+        }
+      } else {
+        allMatches.unshift(currentGame);
+      }
+    }
+  }
+
+  return allMatches
+    .filter(g => {
+      if (isDemoGame(g)) return false;
+      return isGameForTeam(g, team, teams);
+    })
+    .sort((a, b) => {
+      const timeA = a.events?.[0]?.timestamp || (a.date ? new Date(a.date).getTime() : 0);
+      const timeB = b.events?.[0]?.timestamp || (b.date ? new Date(b.date).getTime() : 0);
+      return timeB - timeA;
+    });
 }
 
 export interface RecordedOpponent {

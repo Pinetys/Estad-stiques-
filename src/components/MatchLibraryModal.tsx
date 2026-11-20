@@ -21,6 +21,8 @@ import {
   readJsonFileSafely,
   extractAndSaveTacticalPlaysFromImport,
   pickBestMatchFromImport,
+  mergeCloudMatches,
+  resolveFreshestMatch,
 } from '../utils/libraryUtils';
 import { ensureTeamsForMatches, saveRegisteredTeams, getRegisteredTeams } from '../utils/teamStorage';
 import { syncEngine } from '../lib/syncEngine';
@@ -180,7 +182,29 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
 
   // Load library from storage on mount (healing any cross-contaminated games) and sync from cloud
   useEffect(() => {
-    const saved = getSavedGamesFromStorage();
+    const mergeActiveCurrentGame = (list: Game[]): Game[] => {
+      if (!currentGame || !currentGame.id) return list;
+      const initialSecs = (currentGame.settings?.quarterDurationMinutes || 10) * 60;
+      const curMins = (currentGame.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+      const hasActivity =
+        currentGame.status === 'finished' ||
+        (currentGame.events?.length || 0) > 0 ||
+        (currentGame.homeScore || 0) > 0 ||
+        (currentGame.awayScore || 0) > 0 ||
+        (currentGame.currentQuarter || 1) > 1 ||
+        curMins > 0 ||
+        currentGame.currentSecondsRemaining < initialSecs;
+      if (!hasActivity) return list;
+      const idx = list.findIndex(g => g.id === currentGame.id);
+      if (idx >= 0) {
+        const next = [...list];
+        next[idx] = resolveFreshestMatch(list[idx], currentGame);
+        return next;
+      }
+      return [currentGame, ...list];
+    };
+
+    const saved = mergeActiveCurrentGame(getSavedGamesFromStorage());
     if (recordedTeams && recordedTeams.length > 0) {
       const { sanitized, changed } = sanitizeAndIsolateLibraryGames(saved, recordedTeams);
       if (changed) {
@@ -196,17 +220,18 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
     // Auto sync from cloud Firestore
     syncMatchesFromCloud().then(cloudMatches => {
       if (cloudMatches && cloudMatches.length > 0) {
+        const merged = mergeActiveCurrentGame(mergeCloudMatches(cloudMatches));
         if (recordedTeams && recordedTeams.length > 0) {
-          const { sanitized } = sanitizeAndIsolateLibraryGames(cloudMatches, recordedTeams);
+          const { sanitized } = sanitizeAndIsolateLibraryGames(merged, recordedTeams);
           setLibrary(sanitized);
           setSeasonStats(calculateSeasonStats(sanitized));
         } else {
-          setLibrary(cloudMatches);
-          setSeasonStats(calculateSeasonStats(cloudMatches));
+          setLibrary(merged);
+          setSeasonStats(calculateSeasonStats(merged));
         }
       }
     }).catch(err => console.warn('Cloud sync error in modal:', err));
-  }, [recordedTeams]);
+  }, [recordedTeams, currentGame]);
 
   const refreshLibrary = (games: Game[]) => {
     setLibrary(games);

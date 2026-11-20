@@ -32,7 +32,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { sendMatchToCoachPinety } from '../utils/pinetySync';
-import { saveGameToLibrary } from '../utils/libraryUtils';
+import { saveGameToLibrary, resolveGameTeamAssignment } from '../utils/libraryUtils';
 import { DeviceRole } from '../utils/deviceRole';
 import { SyncStatusBar } from './SyncStatusBar';
 import { useBatteryStatus } from '../hooks/useBatteryStatus';
@@ -149,7 +149,7 @@ export const ScoreHeader: React.FC<ScoreHeaderProps> = ({
   const handleCloseMatch = () => {
     playSound('buzzer', game.settings.soundEnabled);
     triggerHaptic('heavy', game.settings.vibrationEnabled);
-    const finishedGame: Game = {
+    const finishedGame = resolveGameTeamAssignment({
       ...game,
       status: 'finished',
       isClockRunning: false,
@@ -157,9 +157,9 @@ export const ScoreHeader: React.FC<ScoreHeaderProps> = ({
       currentSecondsRemaining: 0,
       shotClockSeconds: 0,
       updatedAt: new Date().toISOString(),
-    };
-    onUpdateGame(() => finishedGame);
+    });
     saveGameToLibrary(finishedGame);
+    onUpdateGame(() => finishedGame);
 
     try {
       fetch('/api/sync/match', {
@@ -928,6 +928,7 @@ export const ScoreHeader: React.FC<ScoreHeaderProps> = ({
                 <ul className="list-disc pl-4 space-y-1 text-gray-400">
                   <li>El marcador de tiempo se congelará a <strong className="text-amber-400 font-mono">00:00</strong>.</li>
                   <li>El reloj de posesión se pondrá a <strong className="text-amber-400 font-mono">0s</strong>.</li>
+                  <li>El partido se guardará directamente en <strong className="text-emerald-400 font-mono">Partidos de {game.homeTeamName}</strong> y en tu Biblioteca.</li>
                   <li>No se podrán registrar nuevos datos por error.</li>
                   <li>Podrás pulsar el botón <strong className="text-amber-400 font-mono">Editar</strong> en cualquier momento para retocar cualquier dato.</li>
                 </ul>

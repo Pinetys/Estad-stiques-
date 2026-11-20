@@ -3,8 +3,8 @@ import { calculatePlayerStats, calculateTeamStats, formatMinutesPlayed, ensureFi
 import { syncMatchToCloud, deleteMatchFromCloud, fetchAllMatchesFromCloud } from '../lib/firebase';
 import { isMasterAdmin } from './accessControl';
 import { getDeviceRole } from './deviceRole';
-import { saveSnapshotToVault } from './vaultBackups';
-import { areCategoriesCompatible } from './teamIsolation';
+import { saveSnapshotToVault, getVaultSnapshots } from './vaultBackups';
+import { areCategoriesCompatible, resolveOwningTeamForGame } from './teamIsolation';
 import { BRAFA_VS_TURO_SENIOR_GAME } from '../data/brafaTuroSeniorMatch';
 
 export const LIBRARY_STORAGE_KEY = 'basketstats_games_library_v2';
@@ -1548,42 +1548,202 @@ export function saveGamesToStorage(games: Game[]): void {
 
 export const saveAllGamesToStorage = saveGamesToStorage;
 
+export function resolveGameTeamAssignment(game: Game): Game {
+  const gameToSave: Game = {
+    ...game,
+    updatedAt: game.updatedAt || new Date().toISOString(),
+  };
+
+  if (!gameToSave.category || !gameToSave.category.trim()) {
+    gameToSave.category = getGameCategory(gameToSave);
+  }
+
+  try {
+    const raw =
+      localStorage.getItem('basketstats_registered_teams_v2') ||
+      localStorage.getItem('basketstats_teams_v1');
+    const activeTeamId = localStorage.getItem('basketstats_active_team_id_v2') || undefined;
+    if (raw) {
+      const teams: TeamProfile[] = JSON.parse(raw);
+      if (Array.isArray(teams) && teams.length > 0) {
+        const hasValidRegisteredTeam = Boolean(
+          gameToSave.teamId && teams.some(t => t.id === gameToSave.teamId)
+        );
+        if (!hasValidRegisteredTeam) {
+          const resolved = resolveOwningTeamForGame(gameToSave, teams, activeTeamId);
+          if (resolved) {
+            gameToSave.teamId = resolved.id;
+            if (!gameToSave.category?.trim() && resolved.category) {
+              gameToSave.category = resolved.category;
+            }
+            if (!gameToSave.homeTeamLogo && resolved.logo) {
+              gameToSave.homeTeamLogo = resolved.logo;
+            }
+            if (!gameToSave.homeTeamColor && resolved.primaryColor) {
+              gameToSave.homeTeamColor = resolved.primaryColor;
+            }
+            if (
+              !gameToSave.homeTeamName ||
+              gameToSave.homeTeamName.trim().toLowerCase() === 'local' ||
+              gameToSave.homeTeamName.trim().toLowerCase() === 'equipo local'
+            ) {
+              gameToSave.homeTeamName = resolved.name;
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+
+  return gameToSave;
+}
+
+export function resolveFreshestMatch(primary: Game, secondary?: Game | null): Game {
+  if (!secondary || secondary.id !== primary.id) return primary;
+
+  const pUpdated = primary.updatedAt ? new Date(primary.updatedAt).getTime() : 0;
+  const sUpdated = secondary.updatedAt ? new Date(secondary.updatedAt).getTime() : 0;
+
+  if (sUpdated > pUpdated && pUpdated > 0) {
+    return secondary;
+  }
+  if (pUpdated > sUpdated && sUpdated > 0) {
+    return primary;
+  }
+
+  if (secondary.status === 'finished' && primary.status !== 'finished') {
+    return secondary;
+  }
+  if (primary.status === 'finished' && secondary.status !== 'finished') {
+    return primary;
+  }
+
+  const pEvents = primary.events?.length || 0;
+  const sEvents = secondary.events?.length || 0;
+  if (sEvents !== pEvents) {
+    return sEvents > pEvents ? secondary : primary;
+  }
+
+  const pScore = (primary.homeScore || 0) + (primary.awayScore || 0);
+  const sScore = (secondary.homeScore || 0) + (secondary.awayScore || 0);
+  if (sScore !== pScore) {
+    return sScore > pScore ? secondary : primary;
+  }
+
+  const pMins = (primary.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+  const sMins = (secondary.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+  if (sMins !== pMins) {
+    return sMins > pMins ? secondary : primary;
+  }
+
+  if ((secondary.currentQuarter || 1) !== (primary.currentQuarter || 1)) {
+    return (secondary.currentQuarter || 1) > (primary.currentQuarter || 1) ? secondary : primary;
+  }
+
+  return secondary.currentSecondsRemaining < primary.currentSecondsRemaining ? secondary : primary;
+}
+
+export function upsertLibraryMatchSyncOnly(game: Game): void {
+  if (!game || !game.id || isDemoGame(game)) return;
+  try {
+    const resolved = resolveGameTeamAssignment(game);
+    const library = getSavedGamesFromStorage();
+    const idx = library.findIndex(g => g.id === resolved.id);
+    let updated: Game[];
+    if (idx >= 0) {
+      updated = [...library];
+      updated[idx] = resolved;
+    } else {
+      updated = [resolved, ...library];
+    }
+    saveGamesToStorage(updated);
+    saveSnapshotToVault(resolved);
+  } catch {}
+}
+
+/**
+ * Recovers any finished (or recorded) matches that might be stranded only in the snapshot vault
+ * (and not tombstoned as deleted) directly into the main library and their corresponding team.
+ */
+export function recoverFinishedVaultMatchesToLibrary(): Game[] {
+  try {
+    const snapshots = getVaultSnapshots();
+    if (!snapshots || snapshots.length === 0) {
+      return getSavedGamesFromStorage();
+    }
+
+    const tombstones = new Set(getDeletedTombstones());
+    const library = getSavedGamesFromStorage();
+    const libMap = new Map<string, Game>(library.map(g => [g.id, g]));
+    let changed = false;
+
+    snapshots.forEach(snap => {
+      const g = snap?.gameData;
+      if (!g || !g.id || isDemoGame(g) || tombstones.has(g.id)) return;
+      const snapMinutes = (g.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+      const hasFinishedOrStats =
+        g.status === 'finished' ||
+        (Array.isArray(g.events) && g.events.length > 0) ||
+        (g.homeScore || 0) > 0 ||
+        (g.awayScore || 0) > 0 ||
+        snapMinutes > 0;
+      if (!hasFinishedOrStats) return;
+
+      const resolved = resolveGameTeamAssignment(g);
+      const existing = libMap.get(resolved.id);
+      if (!existing) {
+        libMap.set(resolved.id, resolved);
+        changed = true;
+      } else {
+        const snapEvents = resolved.events?.length || 0;
+        const exEvents = existing.events?.length || 0;
+        const snapUpdated = resolved.updatedAt ? new Date(resolved.updatedAt).getTime() : 0;
+        const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const exMinutes = (existing.players || []).reduce((acc, p) => acc + (p.minutesPlayedSeconds || 0), 0);
+        const isEmptyExisting =
+          exEvents === 0 && (existing.homeScore || 0) === 0 && (existing.awayScore || 0) === 0 && exMinutes === 0;
+
+        if (isEmptyExisting) {
+          libMap.set(resolved.id, resolved);
+          changed = true;
+        } else if (
+          resolved.status === 'finished' &&
+          existing.status !== 'finished' &&
+          snapEvents >= exEvents &&
+          (!exUpdated || snapUpdated >= exUpdated)
+        ) {
+          libMap.set(resolved.id, resolved);
+          changed = true;
+        } else if (snapUpdated > exUpdated && (snapEvents > exEvents || snapMinutes > exMinutes)) {
+          libMap.set(resolved.id, resolved);
+          changed = true;
+        }
+      }
+    });
+
+    if (changed) {
+      const merged = Array.from(libMap.values());
+      saveGamesToStorage(merged);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('basketstats-library-updated', { detail: { updated: merged } }));
+      }
+      return merged;
+    }
+    return library;
+  } catch {
+    return getSavedGamesFromStorage();
+  }
+}
+
 export function saveOrUpdateGameInLibrary(game: Game): Game[] {
   // Do not save demo or empty unplayed placeholder games
   if (isDemoGame(game)) {
     return getSavedGamesFromStorage();
   }
-  const gameToSave: Game = {
-    ...game,
-    updatedAt: game.updatedAt || new Date().toISOString(),
-  };
-  // Ensure category is explicitly populated
-  if (!gameToSave.category || !gameToSave.category.trim()) {
-    gameToSave.category = getGameCategory(gameToSave);
-  }
-  // Ensure teamId is attached if missing and matching registered team exists (preserving category compatibility!)
-  if (!gameToSave.teamId && gameToSave.homeTeamName) {
-    try {
-      const raw = localStorage.getItem('basketstats_registered_teams_v2') || localStorage.getItem('basketstats_teams_v1');
-      if (raw) {
-        const teams = JSON.parse(raw);
-        if (Array.isArray(teams)) {
-          const homeLower = gameToSave.homeTeamName.toLowerCase().trim();
-          const candidates = teams.filter(t => t.name?.toLowerCase().trim() === homeLower);
-          const gameCatLower = (gameToSave.category || '').toLowerCase().trim();
-          const matching =
-            candidates.find(t => gameCatLower && (t.category || '').toLowerCase().trim() === gameCatLower) ||
-            candidates.find(t => areCategoriesCompatible(t.category, gameToSave.category)) ||
-            (candidates.length === 1 ? candidates[0] : undefined);
-          if (matching) {
-            gameToSave.teamId = matching.id;
-            if (!gameToSave.category && matching.category) {
-              gameToSave.category = matching.category;
-            }
-          }
-        }
-      }
-    } catch {}
+  const gameToSave = resolveGameTeamAssignment(game);
+  // If match was explicitly saved/closed, ensure it isn't blocked by an old tombstone
+  if (gameToSave.id) {
+    removeDeletedTombstone(gameToSave.id);
   }
   const library = getSavedGamesFromStorage();
   const index = library.findIndex(g => g.id === gameToSave.id);
@@ -1598,6 +1758,11 @@ export function saveOrUpdateGameInLibrary(game: Game): Game[] {
   saveSnapshotToVault(gameToSave);
 
   if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('basketstats-library-updated', {
+        detail: { updated, savedGame: gameToSave },
+      })
+    );
     import('../lib/syncEngine')
       .then(({ syncEngine }) => {
         syncEngine.saveAndSyncMatch(gameToSave, { immediate: true });

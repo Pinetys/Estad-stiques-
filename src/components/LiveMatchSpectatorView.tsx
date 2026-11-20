@@ -173,32 +173,41 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
   const homeOnCourt = useMemo(() => homePlayers.filter(p => p.onCourt), [homePlayers]);
   const homeOnBench = useMemo(() => homePlayers.filter(p => !p.onCourt), [homePlayers]);
 
-  // Rival players (derived from opponent events or scouted opponent numbers)
+  // Rival players (derived from recorded game.awayPlayers and/or scouted opponent events)
   const awayPlayers = useMemo(() => {
-    const rivalNumbersSet = new Set<number>();
+    const rivalMap = new Map<number, { number: number; name: string; points: number; fouls: number }>();
+
+    if (Array.isArray(game.awayPlayers)) {
+      game.awayPlayers.forEach(p => {
+        const num = Number(p.number);
+        if (!isNaN(num) && num >= 0) {
+          rivalMap.set(num, {
+            number: num,
+            name: p.name?.trim() || `Jugador #${num}`,
+            points: 0,
+            fouls: p.foulsCount || 0,
+          });
+        }
+      });
+    }
+
     safeEvents.forEach(e => {
       if (e.isOpponentAction && typeof e.opponentPlayerNumber === 'number' && e.opponentPlayerNumber > 0) {
-        rivalNumbersSet.add(e.opponentPlayerNumber);
+        const num = e.opponentPlayerNumber;
+        const existing = rivalMap.get(num) || {
+          number: num,
+          name: `Jugador #${num}`,
+          points: 0,
+          fouls: 0,
+        };
+        if (e.pointsAdded) existing.points += e.pointsAdded;
+        if (e.actionType === 'OPP_FOUL') existing.fouls += 1;
+        rivalMap.set(num, existing);
       }
     });
 
-    const numbers = rivalNumbersSet.size > 0 ? Array.from(rivalNumbersSet).sort((a, b) => a - b) : [4, 5, 7, 9, 10, 11, 12, 14, 15, 23];
-    return numbers.map(num => {
-      const pEvents = safeEvents.filter(e => e.isOpponentAction && e.opponentPlayerNumber === num);
-      let pts = 0;
-      let fouls = 0;
-      pEvents.forEach(e => {
-        if (e.pointsAdded) pts += e.pointsAdded;
-        if (e.actionType === 'OPP_FOUL') fouls++;
-      });
-      return {
-        number: num,
-        name: `Jugador #${num}`,
-        points: pts,
-        fouls: fouls,
-      };
-    });
-  }, [safeEvents]);
+    return Array.from(rivalMap.values()).sort((a, b) => a.number - b.number);
+  }, [game.awayPlayers, safeEvents]);
 
   const isGameOver = game.status === 'finished';
   const foulLimit = game.settings?.foulOutLimit || 5;
@@ -1354,43 +1363,49 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
                 <span className="font-bold text-cyan-400 font-scoreboard text-sm">{game.awayScore} Puntos Totales</span>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-                {awayPlayers.map(player => {
-                  return (
-                    <div
-                      key={player.number}
-                      className="bg-[#0A1838] border border-[#1E376B] rounded-2xl p-3 font-mono flex flex-col justify-between"
-                    >
-                      <div className="flex items-center justify-between border-b border-[#1E3461] pb-1">
-                        <span className="font-scoreboard font-black text-cyan-400 text-xl leading-none">
-                          #{player.number}
-                        </span>
-                        <span className="text-[10px] text-slate-400">
-                          {player.points} pts
-                        </span>
-                      </div>
+              {awayPlayers.length === 0 ? (
+                <div className="p-6 text-center rounded-2xl bg-[#081329] border border-[#1C325F] text-xs font-mono text-slate-400">
+                  Sin dorsales del equipo rival registrados aún. Los puntos del rival se muestran en el marcador global ({game.awayScore} pts).
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                  {awayPlayers.map(player => {
+                    return (
+                      <div
+                        key={player.number}
+                        className="bg-[#0A1838] border border-[#1E376B] rounded-2xl p-3 font-mono flex flex-col justify-between"
+                      >
+                        <div className="flex items-center justify-between border-b border-[#1E3461] pb-1">
+                          <span className="font-scoreboard font-black text-cyan-400 text-xl leading-none">
+                            #{player.number}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {player.points} pts
+                          </span>
+                        </div>
 
-                      <div className="my-2 text-center">
-                        <span className="text-xs font-bold text-slate-200 block truncate">
-                          {player.name}
-                        </span>
-                        <span className="text-[9px] text-slate-400 block">
-                          Faltas: {player.fouls}/{foulLimit}
-                        </span>
-                      </div>
+                        <div className="my-2 text-center">
+                          <span className="text-xs font-bold text-slate-200 block truncate">
+                            {player.name}
+                          </span>
+                          <span className="text-[9px] text-slate-400 block">
+                            Faltas: {player.fouls}/{foulLimit}
+                          </span>
+                        </div>
 
-                      <div className="flex items-center justify-center pt-1 border-t border-[#1E3461]">
-                        <PlayerFoulsIndicator
-                          fouls={player.fouls}
-                          limit={foulLimit}
-                          compact={true}
-                          showDots={true}
-                        />
+                        <div className="flex items-center justify-center pt-1 border-t border-[#1E3461]">
+                          <PlayerFoulsIndicator
+                            fouls={player.fouls}
+                            limit={foulLimit}
+                            compact={true}
+                            showDots={true}
+                          />
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </section>

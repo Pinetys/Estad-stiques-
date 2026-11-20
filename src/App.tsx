@@ -51,8 +51,16 @@ import {
   mergeCloudMatches,
   getSavedGamesFromStorage,
   saveGamesToStorage,
+  recoverFinishedVaultMatchesToLibrary,
+  resolveGameTeamAssignment,
+  resolveFreshestMatch,
+  upsertLibraryMatchSyncOnly,
 } from './utils/libraryUtils';
-import { sanitizeAndIsolateLibraryGames, ensureFivePlayersOnCourt } from './utils/teamIsolation';
+import {
+  sanitizeAndIsolateLibraryGames,
+  ensureFivePlayersOnCourt,
+  resolveOwningTeamForGame,
+} from './utils/teamIsolation';
 import {
   getRegisteredTeams,
   saveRegisteredTeams,
@@ -166,7 +174,7 @@ function createInitialGame(targetTeam?: TeamProfile): Game {
     awayTimeouts: 3,
     homeQuarterFouls: 0,
     awayQuarterFouls: 0,
-    status: 'live',
+    status: 'setup',
     settings: {
       ...DEFAULT_SETTINGS,
       quarterDurationMinutes: initialDuration,
@@ -190,6 +198,24 @@ function createInitialGame(targetTeam?: TeamProfile): Game {
     })),
     updatedAt: new Date().toISOString(),
   };
+}
+
+function hasRecordedMatchActivity(g?: Game | null): boolean {
+  if (!g || !g.id) return false;
+  const initialSecs = (g.settings?.quarterDurationMinutes || 10) * 60;
+  const anyMinutes = (g.players || []).some(p => (p.minutesPlayedSeconds || 0) > 0);
+  return Boolean(
+    g.status === 'finished' ||
+    g.status === 'live' ||
+    (g.events?.length || 0) > 0 ||
+    (g.homeScore || 0) > 0 ||
+    (g.awayScore || 0) > 0 ||
+    (g.currentQuarter || 1) > 1 ||
+    (typeof g.currentSecondsRemaining === 'number' && g.currentSecondsRemaining < initialSecs) ||
+    anyMinutes ||
+    (g.awayTeamName && g.awayTeamName !== 'Equipo Rival') ||
+    (g.awayPlayers && g.awayPlayers.length > 0)
+  );
 }
 
 function hydrateSavedGame(parsed: any): Game | null {
@@ -251,25 +277,27 @@ export default function App() {
       if (savedRaw) {
         const parsed = hydrateSavedGame(JSON.parse(savedRaw));
         if (parsed) {
-          hadPersistedGameOnBootRef.current = true;
+          hadPersistedGameOnBootRef.current = hasRecordedMatchActivity(parsed);
           // Pause running clock cleanly on unexpected page reload so time doesn't jump out of control
-          if (parsed.isClockRunning) {
-            parsed.isClockRunning = false;
-            parsed.isShotClockRunning = false;
-          }
-          // Cross-check with library: if library has a copy of THIS exact game ID with MORE events, recover it!
+          parsed.isClockRunning = false;
+          parsed.isShotClockRunning = false;
+          // Cross-check with library safely without ever reverting local undos when local updatedAt is newer
           try {
             const libMatch = getSavedGamesFromStorage().find(g => g.id === parsed.id);
-            if (libMatch && (libMatch.events?.length || 0) > (parsed.events?.length || 0)) {
-              return {
-                ...libMatch,
-                isClockRunning: false,
-                isShotClockRunning: false,
-                settings: {
-                  ...libMatch.settings,
-                  courtMode: Boolean(parsed.settings?.courtMode || libMatch.settings?.courtMode),
-                },
-              };
+            if (libMatch) {
+              const best = resolveFreshestMatch(parsed, libMatch);
+              if (best === libMatch) {
+                hadPersistedGameOnBootRef.current = true;
+                return {
+                  ...libMatch,
+                  isClockRunning: false,
+                  isShotClockRunning: false,
+                  settings: {
+                    ...libMatch.settings,
+                    courtMode: Boolean(parsed.settings?.courtMode || libMatch.settings?.courtMode),
+                  },
+                };
+              }
             }
           } catch {}
           return parsed;
@@ -277,7 +305,13 @@ export default function App() {
       }
       // Fallback: if primary storage was empty, recover any in-progress live match from library
       const liveInLibrary = getSavedGamesFromStorage().find(
-        g => g.status === 'live' && ((g.events?.length || 0) > 0 || (g.homeScore || 0) > 0 || (g.awayScore || 0) > 0)
+        g =>
+          g.status === 'live' &&
+          ((g.events?.length || 0) > 0 ||
+            (g.homeScore || 0) > 0 ||
+            (g.awayScore || 0) > 0 ||
+            (g.currentQuarter || 1) > 1 ||
+            (g.players || []).some(p => (p.minutesPlayedSeconds || 0) > 0))
       );
       if (liveInLibrary) {
         hadPersistedGameOnBootRef.current = true;
@@ -297,8 +331,8 @@ export default function App() {
       }
       const savedRaw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(CURRENT_GAME_BACKUP_KEY);
       if (savedRaw) {
-        const p = JSON.parse(savedRaw);
-        if (p && p.status === 'live' && ((p.events?.length || 0) > 0 || (p.homeScore || 0) > 0 || (p.awayScore || 0) > 0)) {
+        const p = hydrateSavedGame(JSON.parse(savedRaw));
+        if (p && p.status === 'live' && hasRecordedMatchActivity(p)) {
           return 'live';
         }
       }
@@ -354,6 +388,27 @@ export default function App() {
     setSyncPairingInitialTab(tab);
     setShowSyncPairingModal(true);
   };
+
+  // Recover any previously closed/finished matches stranded only in the recovery vault
+  // and keep libraryGames state synced in real time when any component saves or closes a game.
+  useEffect(() => {
+    try {
+      const recovered = recoverFinishedVaultMatchesToLibrary();
+      const currentTeams = getRegisteredTeams();
+      const { sanitized, changed } = sanitizeAndIsolateLibraryGames(recovered, currentTeams);
+      if (changed) {
+        saveGamesToStorage(sanitized);
+      }
+      setLibraryGames(sanitized);
+    } catch {}
+
+    const handleLibraryUpdated = () => {
+      setLibraryGames(getSavedGamesFromStorage());
+      setTeams(getRegisteredTeams());
+    };
+    window.addEventListener('basketstats-library-updated', handleLibraryUpdated);
+    return () => window.removeEventListener('basketstats-library-updated', handleLibraryUpdated);
+  }, []);
 
   useEffect(() => {
     const handleOpenPinetyModal = (e: any) => {
@@ -924,19 +979,23 @@ export default function App() {
           }
 
           // If this device had an active persisted match in STORAGE_KEY, NEVER swap it to a different match!
-          // Only upgrade THIS SAME match ID if cloud/server has strictly more events for the exact same ID.
+          // Only upgrade THIS SAME match ID if cloud/server has strictly fresher/more complete state.
           if (hadPersistedGameOnBootRef.current) {
             const sameIdUpdate = sanitized.find(m => m.id === currentGame.id);
-            if (sameIdUpdate && (sameIdUpdate.events?.length || 0) > (currentGame.events?.length || 0)) {
-              isRemoteSyncInProgressRef.current = true;
-              return {
-                ...sameIdUpdate,
-                isClockRunning: false,
-                settings: {
-                  ...sameIdUpdate.settings,
-                  courtMode: Boolean(currentGame.settings?.courtMode || sameIdUpdate.settings?.courtMode),
-                },
-              };
+            if (sameIdUpdate) {
+              const best = resolveFreshestMatch(currentGame, sameIdUpdate);
+              if (best === sameIdUpdate) {
+                isRemoteSyncInProgressRef.current = true;
+                return {
+                  ...sameIdUpdate,
+                  isClockRunning: false,
+                  isShotClockRunning: false,
+                  settings: {
+                    ...sameIdUpdate.settings,
+                    courtMode: Boolean(currentGame.settings?.courtMode || sameIdUpdate.settings?.courtMode),
+                  },
+                };
+              }
             }
             return currentGame;
           }
@@ -1081,6 +1140,7 @@ export default function App() {
   const [showShareModal, setShowShareModal] = useState(false);
   const [showRosterModal, setShowRosterModal] = useState(false);
   const [showNewGameModal, setShowNewGameModal] = useState(false);
+  const [pendingNewGameTeamId, setPendingNewGameTeamId] = useState<string | null>(null);
   const [showAICoachModal, setShowAICoachModal] = useState(false);
   const [showLibraryModal, setShowLibraryModal] = useState(false);
   const [showMobileHeaderMenu, setShowMobileHeaderMenu] = useState(false);
@@ -1138,7 +1198,7 @@ export default function App() {
   const lastClockCloudBroadcastRef = useRef<number>(0);
   const lastLocalStatePersistRef = useRef<number>(0);
 
-  // Guarantee instant synchronous save + sendBeacon flush when refreshing, closing tab, minimizing, or switching apps
+  // Guarantee instant synchronous save + library flush + sendBeacon when refreshing, closing tab, minimizing, or switching apps
   useEffect(() => {
     const handleEmergencySave = () => {
       try {
@@ -1146,12 +1206,10 @@ export default function App() {
         localStorage.setItem(STORAGE_KEY, snapshot);
         localStorage.setItem(CURRENT_GAME_BACKUP_KEY, snapshot);
         const currentRole = deviceRoleRef.current || deviceRole;
-        const hasActivity =
-          game.status === 'live' ||
-          game.status === 'finished' ||
-          game.events.length > 0 ||
-          game.homeScore > 0 ||
-          game.awayScore > 0;
+        const hasActivity = hasRecordedMatchActivity(game);
+        if (hasActivity && currentRole === 'recorder') {
+          upsertLibraryMatchSyncOnly(game);
+        }
         if (currentRole === 'recorder' && hasActivity && typeof navigator !== 'undefined' && navigator.sendBeacon) {
           const blob = new Blob([JSON.stringify({ match: game })], { type: 'application/json' });
           navigator.sendBeacon('/api/sync/match', blob);
@@ -1183,10 +1241,19 @@ export default function App() {
     try {
       const now = Date.now();
 
-      // Structural fingerprint: baskets, fouls, events, quarter changes, timeouts, substitutions, clock stop/start, courtMode, names
+      // Structural fingerprint: baskets, fouls, events, assists, shot location, rival roster,
+      // quarter changes, timeouts, substitutions, clock stop/start, paused clock & minutes, courtMode, names
       const courtSignature = (game.players || []).filter(p => p.onCourt).map(p => p.id).sort().join(',');
-      const lastEventId = game.events?.[0]?.id || '';
-      const currentSignature = `${game.id}_${game.homeScore}_${game.awayScore}_${game.events?.length || 0}_${game.currentQuarter}_${game.homeQuarterFouls}_${game.awayQuarterFouls}_${game.homeTimeouts}_${game.awayTimeouts}_${game.status}_${game.isClockRunning}_${Boolean(game.settings?.courtMode)}_${game.homeTeamName}_${game.awayTeamName}_${courtSignature}_${lastEventId}`;
+      const lastEvent = game.events?.[0];
+      const lastEventId = lastEvent?.id || '';
+      const lastEventDetail = lastEvent
+        ? `${lastEvent.assistedByPlayerId || ''}:${lastEvent.shotLocation ? `${lastEvent.shotLocation.x},${lastEvent.shotLocation.y}` : ''}`
+        : '';
+      const awayPlayersSig = (game.awayPlayers || []).map(p => `${p.id}:${p.number}:${p.name}`).join(',');
+      const pausedClockAndMinsSig = !game.isClockRunning
+        ? `${game.currentSecondsRemaining}_${game.shotClockSeconds ?? 24}_${(game.players || []).reduce((s, p) => s + (p.minutesPlayedSeconds || 0), 0)}`
+        : 'running';
+      const currentSignature = `${game.id}_${game.homeScore}_${game.awayScore}_${game.events?.length || 0}_${game.currentQuarter}_${game.homeQuarterFouls}_${game.awayQuarterFouls}_${game.homeTimeouts}_${game.awayTimeouts}_${game.status}_${game.isClockRunning}_${Boolean(game.settings?.courtMode)}_${game.homeTeamName}_${game.awayTeamName}_${courtSignature}_${lastEventId}_${lastEventDetail}_${awayPlayersSig}_${pausedClockAndMinsSig}`;
       const hasStructuralChange = currentSignature !== lastStructuralSignatureRef.current;
 
       // 1. ALWAYS persist active match state synchronously to STORAGE_KEY + backup on every update
@@ -1196,13 +1263,7 @@ export default function App() {
       localStorage.setItem(STORAGE_KEY, serialized);
       localStorage.setItem(CURRENT_GAME_BACKUP_KEY, serialized);
 
-      const hasPersistableMatchData =
-        game.status === 'live' ||
-        game.status === 'finished' ||
-        game.events.length > 0 ||
-        game.homeScore > 0 ||
-        game.awayScore > 0 ||
-        game.awayTeamName !== 'Equipo Rival';
+      const hasPersistableMatchData = hasRecordedMatchActivity(game);
 
       if (isRemoteSyncInProgressRef.current) {
         isRemoteSyncInProgressRef.current = false;
@@ -1233,6 +1294,9 @@ export default function App() {
         }
       } else if (isPeriodicClockBroadcastDue) {
         lastClockCloudBroadcastRef.current = now;
+        if (hasPersistableMatchData) {
+          upsertLibraryMatchSyncOnly(game);
+        }
         syncEngine.saveAndSyncMatch(game, { immediate: false });
       }
     } catch {
@@ -1258,15 +1322,15 @@ export default function App() {
         }
         lastAutoSyncedFinishedGameIdRef.current = game.id;
 
-        const finalizedMatch: Game = {
+        const finalizedMatch: Game = resolveGameTeamAssignment({
           ...game,
           status: 'finished',
           updatedAt: game.updatedAt || new Date().toISOString(),
-        };
+        });
 
         console.log('[AutoSync] Partido finalizado detectado ("live" -> "finished"). Sincronizando con Firestore y la nube...', finalizedMatch.id);
 
-        // 1. Guardar de forma permanente en la biblioteca local
+        // 1. Guardar de forma permanente en la biblioteca local y actualizar el equipo
         saveOrUpdateGameInLibrary(finalizedMatch);
         setLibraryGames(getSavedGamesFromStorage());
 
@@ -1317,6 +1381,12 @@ export default function App() {
     setActiveTeamId(teamId);
     setActiveTeamIdState(teamId);
 
+    if (game.teamId !== targetTeam.id && hasRecordedMatchActivity(game)) {
+      const pausedPrev: Game = { ...game, isClockRunning: false, isShotClockRunning: false };
+      saveOrUpdateGameInLibrary(pausedPrev);
+      setLibraryGames(getSavedGamesFromStorage());
+    }
+
     setGame(prev => {
       // If previous game already belongs to this team, update branding and category
       if (prev.teamId === targetTeam.id) {
@@ -1327,12 +1397,6 @@ export default function App() {
           homeTeamLogo: targetTeam.logo,
           homeTeamColor: targetTeam.primaryColor || prev.homeTeamColor,
         };
-      }
-
-      // If previous game belongs to ANOTHER team and has recorded stats,
-      // preserve it in library so its stats stay with that team!
-      if (prev.events.length > 0 || prev.homeScore > 0 || prev.awayScore > 0) {
-        saveOrUpdateGameInLibrary(prev);
       }
 
       // Initialize a clean, strictly isolated match for targetTeam
@@ -1493,6 +1557,7 @@ export default function App() {
 
       return {
         ...prev,
+        status: prev.status === 'setup' ? 'live' : prev.status,
         isClockRunning: shouldAutoPause ? false : prev.isClockRunning,
         shotClockSeconds: nextShotClock !== undefined ? nextShotClock : prev.shotClockSeconds,
         isShotClockRunning: nextShotClockRunning !== undefined ? nextShotClockRunning : prev.isShotClockRunning,
@@ -1528,6 +1593,7 @@ export default function App() {
       return {
         ...prev,
         events: [updatedLastEvent, ...prev.events.slice(1)],
+        updatedAt: new Date().toISOString(),
       };
     });
   };
@@ -1544,6 +1610,9 @@ export default function App() {
     triggerHaptic('light', game.settings.vibrationEnabled);
 
     setGame(prev => {
+      const nowIso = new Date().toISOString();
+      const nextStatus = prev.status === 'setup' ? 'live' : prev.status;
+
       if (team === 'home') {
         const targetPlayerId =
           customPlayerId ||
@@ -1573,6 +1642,7 @@ export default function App() {
             actionLabel: `${actionDef.label} (Ajuste Marcador)`,
             pointsAdded: delta,
             isOpponentAction: false,
+            playersOnCourtIds: prev.players.filter(p => p.onCourt).map(p => p.id),
             scoreSnapshot: {
               home: newHome,
               away: prev.awayScore,
@@ -1588,27 +1658,67 @@ export default function App() {
 
           return {
             ...prev,
+            status: nextStatus,
+            shotClockSeconds: 24,
+            isShotClockRunning: true,
             homeScore: newHome,
             events: [newEvent, ...prev.events],
             quarterScores: updatedQuarterScores,
+            updatedAt: nowIso,
           };
         } else if (delta < 0) {
-          // Deduct points from the selected player's last scoring event (or game events)
-          const newHome = Math.max(0, prev.homeScore + delta);
+          if (prev.homeScore <= 0) return prev;
+          const pointsToRemove = Math.min(prev.homeScore, Math.abs(delta));
+          const newHome = Math.max(0, prev.homeScore - pointsToRemove);
           let remainingEvents = [...prev.events];
+          let affectedQuarter = prev.currentQuarter;
 
-          // Find the latest scoring event for this player (or any home player) to deduct/remove
-          const eventIndex = remainingEvents.findIndex(
-            e => !e.isOpponentAction && (targetPlayerId ? e.playerId === targetPlayerId : true) && e.pointsAdded > 0
+          // Prefer an exact point match (e.g. FTM for -1) on targetPlayer, then any home exact match, then any home scoring event
+          let eventIndex = remainingEvents.findIndex(
+            e => !e.isOpponentAction && (targetPlayerId ? e.playerId === targetPlayerId : true) && e.pointsAdded === pointsToRemove
           );
+          if (eventIndex === -1 && targetPlayerId) {
+            eventIndex = remainingEvents.findIndex(
+              e => !e.isOpponentAction && e.playerId === targetPlayerId && e.pointsAdded > 0
+            );
+          }
+          if (eventIndex === -1) {
+            eventIndex = remainingEvents.findIndex(
+              e => !e.isOpponentAction && e.pointsAdded === pointsToRemove
+            );
+          }
+          if (eventIndex === -1) {
+            eventIndex = remainingEvents.findIndex(
+              e => !e.isOpponentAction && e.pointsAdded > 0
+            );
+          }
 
           if (eventIndex !== -1) {
-            remainingEvents.splice(eventIndex, 1);
+            const targetEv = remainingEvents[eventIndex];
+            affectedQuarter = targetEv.quarter;
+            if (targetEv.pointsAdded <= pointsToRemove) {
+              remainingEvents.splice(eventIndex, 1);
+            } else {
+              // Downgrade 3PM->2PM or 2PM->FTM (or 3PM->FTM if delta=-2) so player stats stay 100% synced with scoreboard!
+              const newPts = targetEv.pointsAdded - pointsToRemove;
+              const newActionType: StatActionType = newPts === 2 ? '2PM' : 'FTM';
+              const newLabel = ACTION_DEFINITIONS[newActionType]?.label || newActionType;
+              remainingEvents[eventIndex] = {
+                ...targetEv,
+                actionType: newActionType,
+                actionLabel: `${newLabel} (Ajuste -${pointsToRemove})`,
+                pointsAdded: newPts,
+                scoreSnapshot: {
+                  home: Math.max(0, (targetEv.scoreSnapshot?.home ?? prev.homeScore) - pointsToRemove),
+                  away: targetEv.scoreSnapshot?.away ?? prev.awayScore,
+                },
+              };
+            }
           }
 
           const updatedQuarterScores = prev.quarterScores.map(qs => {
-            if (qs.quarter === prev.currentQuarter) {
-              return { ...qs, home: Math.max(0, qs.home + delta) };
+            if (qs.quarter === affectedQuarter) {
+              return { ...qs, home: Math.max(0, qs.home - pointsToRemove) };
             }
             return qs;
           });
@@ -1618,9 +1728,10 @@ export default function App() {
             homeScore: newHome,
             events: remainingEvents,
             quarterScores: updatedQuarterScores,
+            updatedAt: nowIso,
           };
         } else {
-          // General adjustment
+          // General adjustment (+ without target player fallback)
           const newHome = Math.max(0, prev.homeScore + delta);
           const updatedQuarterScores = prev.quarterScores.map(qs => {
             if (qs.quarter === prev.currentQuarter) {
@@ -1630,22 +1741,25 @@ export default function App() {
           });
           return {
             ...prev,
+            status: nextStatus,
+            shotClockSeconds: delta > 0 ? 24 : prev.shotClockSeconds,
+            isShotClockRunning: delta > 0 ? true : prev.isShotClockRunning,
             homeScore: newHome,
             quarterScores: updatedQuarterScores,
+            updatedAt: nowIso,
           };
         }
       } else {
         // Away adjustment
-        const newAway = Math.max(0, prev.awayScore + delta);
-        const updatedQuarterScores = prev.quarterScores.map(qs => {
-          if (qs.quarter === prev.currentQuarter) {
-            return { ...qs, away: Math.max(0, qs.away + delta) };
-          }
-          return qs;
-        });
-
         let remainingEvents = [...prev.events];
         if (delta > 0) {
+          const newAway = Math.max(0, prev.awayScore + delta);
+          const updatedQuarterScores = prev.quarterScores.map(qs => {
+            if (qs.quarter === prev.currentQuarter) {
+              return { ...qs, away: Math.max(0, qs.away + delta) };
+            }
+            return qs;
+          });
           const actionType = delta === 1 ? 'OPP_1P' : delta === 2 ? 'OPP_2P' : 'OPP_3P';
           const newEvent: PlayEvent = {
             id: `ev-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -1658,22 +1772,69 @@ export default function App() {
             actionLabel: `+${delta} Rival (Ajuste)`,
             pointsAdded: delta,
             isOpponentAction: true,
+            playersOnCourtIds: prev.players.filter(p => p.onCourt).map(p => p.id),
             scoreSnapshot: { home: prev.homeScore, away: newAway },
           };
           remainingEvents = [newEvent, ...remainingEvents];
+          return {
+            ...prev,
+            status: nextStatus,
+            shotClockSeconds: 24,
+            isShotClockRunning: true,
+            awayScore: newAway,
+            events: remainingEvents,
+            quarterScores: updatedQuarterScores,
+            updatedAt: nowIso,
+          };
         } else if (delta < 0) {
-          const oppIdx = remainingEvents.findIndex(e => e.isOpponentAction && e.pointsAdded > 0);
-          if (oppIdx !== -1) {
-            remainingEvents.splice(oppIdx, 1);
-          }
-        }
+          if (prev.awayScore <= 0) return prev;
+          const pointsToRemove = Math.min(prev.awayScore, Math.abs(delta));
+          const newAway = Math.max(0, prev.awayScore - pointsToRemove);
+          let affectedQuarter = prev.currentQuarter;
 
-        return {
-          ...prev,
-          awayScore: newAway,
-          events: remainingEvents,
-          quarterScores: updatedQuarterScores,
-        };
+          let oppIdx = remainingEvents.findIndex(e => e.isOpponentAction && e.pointsAdded === pointsToRemove);
+          if (oppIdx === -1) {
+            oppIdx = remainingEvents.findIndex(e => e.isOpponentAction && e.pointsAdded > 0);
+          }
+
+          if (oppIdx !== -1) {
+            const targetEv = remainingEvents[oppIdx];
+            affectedQuarter = targetEv.quarter;
+            if (targetEv.pointsAdded <= pointsToRemove) {
+              remainingEvents.splice(oppIdx, 1);
+            } else {
+              const newPts = targetEv.pointsAdded - pointsToRemove;
+              const newActionType: StatActionType = newPts === 2 ? 'OPP_2P' : 'OPP_1P';
+              const dorsalSuffix = targetEv.opponentPlayerNumber !== undefined ? ` (#${targetEv.opponentPlayerNumber})` : '';
+              remainingEvents[oppIdx] = {
+                ...targetEv,
+                actionType: newActionType,
+                actionLabel: `+${newPts} Rival${dorsalSuffix} (Ajuste -${pointsToRemove})`,
+                pointsAdded: newPts,
+                scoreSnapshot: {
+                  home: targetEv.scoreSnapshot?.home ?? prev.homeScore,
+                  away: Math.max(0, (targetEv.scoreSnapshot?.away ?? prev.awayScore) - pointsToRemove),
+                },
+              };
+            }
+          }
+
+          const updatedQuarterScores = prev.quarterScores.map(qs => {
+            if (qs.quarter === affectedQuarter) {
+              return { ...qs, away: Math.max(0, qs.away - pointsToRemove) };
+            }
+            return qs;
+          });
+
+          return {
+            ...prev,
+            awayScore: newAway,
+            events: remainingEvents,
+            quarterScores: updatedQuarterScores,
+            updatedAt: nowIso,
+          };
+        }
+        return prev;
       }
     });
   };
@@ -1773,6 +1934,7 @@ export default function App() {
 
       return {
         ...prev,
+        status: prev.status === 'setup' ? 'live' : prev.status,
         isClockRunning: shouldAutoPause ? false : prev.isClockRunning,
         shotClockSeconds: nextShotClock,
         isShotClockRunning: nextShotClockRunning,
@@ -1868,11 +2030,13 @@ export default function App() {
         const isMadeBasket = pointsToAdd > 0;
         return {
           ...prev,
+          status: prev.status === 'setup' ? 'live' : prev.status,
           shotClockSeconds: isMadeBasket ? 24 : prev.shotClockSeconds,
           isShotClockRunning: isMadeBasket ? true : prev.isShotClockRunning,
           awayScore: newAwayScore,
           events: [newEvent, ...prev.events],
           quarterScores: updatedQuarterScores,
+          updatedAt: new Date().toISOString(),
         };
       }
 
@@ -1923,11 +2087,13 @@ export default function App() {
       const isHomeMadeBasket = pointsToAdd > 0;
       return {
         ...prev,
+        status: prev.status === 'setup' ? 'live' : prev.status,
         shotClockSeconds: isHomeMadeBasket ? 24 : prev.shotClockSeconds,
         isShotClockRunning: isHomeMadeBasket ? true : prev.isShotClockRunning,
         homeScore: newHomeScore,
         events: [newEvent, ...prev.events],
         quarterScores: updatedQuarterScores,
+        updatedAt: new Date().toISOString(),
       };
     });
 
@@ -2299,12 +2465,16 @@ export default function App() {
     selectedRoster?: Player[];
     settings: GameSettings;
   }) => {
-    // Ensure current game is saved in the library first
-    saveGameToLibrary(game);
+    // Save outgoing game only if it has recorded activity or was explicitly started
+    if (hasRecordedMatchActivity(game)) {
+      const pausedPrev: Game = { ...game, isClockRunning: false, isShotClockRunning: false };
+      saveGameToLibrary(pausedPrev);
+    }
+    setPendingNewGameTeamId(null);
 
-    // Prepare fresh roster from selected recorded team or existing players
+    // Prepare fresh roster from selected recorded team or matched registered team
     let initialPlayers: Player[];
-    const foundTeam = newConfig.homeTeamId ? teams.find(t => t.id === newConfig.homeTeamId) : null;
+    let foundTeam = newConfig.homeTeamId ? teams.find(t => t.id === newConfig.homeTeamId) : undefined;
 
     if (newConfig.selectedRoster && newConfig.selectedRoster.length > 0) {
       initialPlayers = newConfig.selectedRoster.map(p => ({
@@ -2326,16 +2496,32 @@ export default function App() {
       initialPlayers = game.players.map(p => ({ ...p, foulsCount: 0, isFouledOut: false, minutesPlayedSeconds: 0, quarterSeconds: {} }));
     }
 
-    if (newConfig.homeTeamId) {
-      setActiveTeamId(newConfig.homeTeamId);
-      setActiveTeamIdState(newConfig.homeTeamId);
+    if (!foundTeam) {
+      foundTeam = resolveOwningTeamForGame(
+        {
+          id: 'new-game-probe',
+          homeTeamName: newConfig.homeTeamName,
+          category: newConfig.category,
+          players: initialPlayers,
+          events: [],
+        } as Game,
+        teams,
+        activeTeamId
+      );
+    }
+
+    const resolvedTeamId = newConfig.homeTeamId || foundTeam?.id;
+
+    if (resolvedTeamId) {
+      setActiveTeamId(resolvedTeamId);
+      setActiveTeamIdState(resolvedTeamId);
     }
 
     const resolvedCategory = newConfig.category?.trim() || foundTeam?.category?.trim() || game.category?.trim() || 'Senior Masculino';
 
     const freshGame: Game = {
       id: `game-${Date.now()}`,
-      teamId: newConfig.homeTeamId || (foundTeam ? foundTeam.id : game.teamId),
+      teamId: resolvedTeamId,
       category: resolvedCategory,
       title: 'Partido en Directo',
       date: new Date().toLocaleDateString('es-ES', {
@@ -2404,13 +2590,9 @@ export default function App() {
     playSound('click', game.settings.soundEnabled);
     triggerHaptic('light', game.settings.vibrationEnabled);
     const isExitingCourtMode = Boolean(game.settings.courtMode);
-    const hasMatchContent =
-      game.status === 'finished' ||
-      game.events.length > 0 ||
-      game.homeScore > 0 ||
-      game.awayScore > 0;
+    const hasMatchContent = hasRecordedMatchActivity(game);
 
-    if (isExitingCourtMode && hasMatchContent) {
+    if (hasMatchContent) {
       saveOrUpdateGameInLibrary(game);
       setLibraryGames(getSavedGamesFromStorage());
       syncEngine.saveAndSyncMatch(game, { immediate: true });
@@ -2425,17 +2607,58 @@ export default function App() {
           courtMode: !prev.settings.courtMode,
         },
       };
-      try {
-        const serialized = JSON.stringify(next);
-        localStorage.setItem(STORAGE_KEY, serialized);
-        localStorage.setItem(CURRENT_GAME_BACKUP_KEY, serialized);
-      } catch {}
+      persistGameSnapshotLocally(next);
       return next;
     });
 
     if (isExitingCourtMode && (game.status === 'finished' || activeTab === 'teams')) {
       setActiveTab('live');
     }
+  };
+
+  // Unified match loader: saves outgoing unfinished match, resolves freshest snapshot of target match, pauses clocks, and syncs
+  const loadAndActivateMatch = (loadedGame: Game, opts?: { stampUpdatedAt?: boolean }) => {
+    if (game.id && game.id !== loadedGame.id && hasRecordedMatchActivity(game)) {
+      const pausedOutgoing: Game = { ...game, isClockRunning: false, isShotClockRunning: false };
+      saveOrUpdateGameInLibrary(pausedOutgoing);
+    }
+
+    const fromStorage = getSavedGamesFromStorage().find(g => g.id === loadedGame.id);
+    const sameActive = game.id === loadedGame.id ? game : null;
+    let freshest = resolveFreshestMatch(loadedGame, fromStorage);
+    if (sameActive) {
+      freshest = resolveFreshestMatch(freshest, sameActive);
+    }
+
+    if (freshest.teamId) {
+      setActiveTeamId(freshest.teamId);
+      setActiveTeamIdState(freshest.teamId);
+    }
+    setTeams(getRegisteredTeams());
+    hadPersistedGameOnBootRef.current = true;
+
+    setGame(prev => {
+      const nextGame: Game = {
+        ...freshest,
+        isClockRunning: false,
+        isShotClockRunning: false,
+        players: ensureFivePlayersOnCourt(freshest.players, freshest.settings?.foulOutLimit || 5),
+        updatedAt: opts?.stampUpdatedAt ? new Date().toISOString() : (freshest.updatedAt || new Date().toISOString()),
+        settings: {
+          ...freshest.settings,
+          courtMode: prev.settings?.courtMode || Boolean(freshest.settings?.courtMode),
+        },
+      };
+      persistGameSnapshotLocally(nextGame);
+      saveGameToLibrary(nextGame);
+      if ((deviceRoleRef.current || deviceRole) === 'recorder') {
+        syncEngine.saveAndSyncMatch(nextGame, { immediate: true });
+      }
+      return nextGame;
+    });
+    setSelectedPlayerId(freshest.players.find(p => p.onCourt)?.id || freshest.players[0]?.id || null);
+    setLibraryGames(getSavedGamesFromStorage());
+    setActiveTab('live');
   };
 
   const recentEvent = game.events.length > 0 ? game.events[0] : null;
@@ -2507,6 +2730,35 @@ export default function App() {
           onOpenPWAInstall={() => setShowPWAInstallModal(true)}
           onOpenSettings={() => setShowGameSettingsModal(true)}
           onToggleBatterySaver={handleToggleBatterySaver}
+          onGoToTeams={() => {
+            const hasMatchContent = hasRecordedMatchActivity(game);
+            if (hasMatchContent) {
+              const resolved = resolveGameTeamAssignment({
+                ...game,
+                isClockRunning: false,
+                isShotClockRunning: false,
+              });
+              saveOrUpdateGameInLibrary(resolved);
+              syncEngine.saveAndSyncMatch(resolved, { immediate: true });
+            }
+            setGame(prev => {
+              const next: Game = {
+                ...prev,
+                isClockRunning: false,
+                isShotClockRunning: false,
+                updatedAt: new Date().toISOString(),
+                settings: {
+                  ...prev.settings,
+                  courtMode: false,
+                },
+              };
+              persistGameSnapshotLocally(next);
+              return next;
+            });
+            setLibraryGames(getSavedGamesFromStorage());
+            setTeams(getRegisteredTeams());
+            setActiveTab('teams');
+          }}
         />
       ) : (
         <>
@@ -2518,6 +2770,11 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   playSound('click', game.settings.soundEnabled);
+                  if (hasRecordedMatchActivity(game)) {
+                    saveOrUpdateGameInLibrary(game);
+                  }
+                  setLibraryGames(getSavedGamesFromStorage());
+                  setTeams(getRegisteredTeams());
                   setActiveTab('teams');
                 }}
                 className="flex items-center gap-1.5 hover:opacity-90 transition shrink-0"
@@ -2561,6 +2818,10 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   playSound('click', game.settings.soundEnabled);
+                  if (hasRecordedMatchActivity(game)) {
+                    saveOrUpdateGameInLibrary(game);
+                    setLibraryGames(getSavedGamesFromStorage());
+                  }
                   setActiveTab('teams');
                 }}
                 className={`px-2.5 sm:px-3 py-1.5 rounded-lg transition flex items-center gap-1 ${
@@ -2899,6 +3160,10 @@ export default function App() {
                           <button
                             onClick={() => {
                               setShowMobileHeaderMenu(false);
+                              if (hasRecordedMatchActivity(game)) {
+                                saveOrUpdateGameInLibrary(game);
+                                setLibraryGames(getSavedGamesFromStorage());
+                              }
                               setActiveTab('teams');
                             }}
                             className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-neutral-800 text-gray-200 text-xs font-semibold text-left transition"
@@ -3258,33 +3523,11 @@ export default function App() {
                 onDeleteTeam={handleDeleteTeam}
                 onDeleteGame={handleDeleteMatchEverywhere}
                 onCreateMatchForTeam={team => {
-                  handleSelectTeam(team.id, team);
+                  setPendingNewGameTeamId(team.id);
                   setShowNewGameModal(true);
                 }}
                 onResumeGame={() => setActiveTab('live')}
-                onLoadGame={loadedGame => {
-                  if (loadedGame.teamId) {
-                    setActiveTeamId(loadedGame.teamId);
-                    setActiveTeamIdState(loadedGame.teamId);
-                  }
-                  setGame(prev => {
-                    const nextGame: Game = {
-                      ...loadedGame,
-                      players: ensureFivePlayersOnCourt(loadedGame.players, loadedGame.settings?.foulOutLimit || 5),
-                      updatedAt: loadedGame.updatedAt || new Date().toISOString(),
-                      settings: {
-                        ...loadedGame.settings,
-                        courtMode: prev.settings?.courtMode || Boolean(loadedGame.settings?.courtMode),
-                      },
-                    };
-                    persistGameSnapshotLocally(nextGame);
-                    saveGameToLibrary(nextGame);
-                    syncEngine.saveAndSyncMatch(nextGame, { immediate: true });
-                    return nextGame;
-                  });
-                  setSelectedPlayerId(loadedGame.players.find(p => p.onCourt)?.id || loadedGame.players[0]?.id || null);
-                  setActiveTab('live');
-                }}
+                onLoadGame={loadedGame => loadAndActivateMatch(loadedGame)}
                 onOpenCourtMode={toggleCourtMode}
                 onOpenRosterModal={team => {
                   handleSelectTeam(team.id, team);
@@ -3471,6 +3714,11 @@ export default function App() {
                 id="tab-teams-btn"
                 onClick={() => {
                   playSound('click', game.settings.soundEnabled);
+                  if (hasRecordedMatchActivity(game)) {
+                    saveOrUpdateGameInLibrary(game);
+                  }
+                  setLibraryGames(getSavedGamesFromStorage());
+                  setTeams(getRegisteredTeams());
                   setActiveTab('teams');
                 }}
                 className={`flex flex-col items-center justify-center py-1.5 rounded-xl transition ${
@@ -3613,9 +3861,12 @@ export default function App() {
         <NewGameModal
           currentGame={game}
           recordedTeams={teams}
-          activeTeamId={activeTeamId}
+          activeTeamId={pendingNewGameTeamId || activeTeamId}
           onSaveNewTeam={handleSaveTeam}
-          onClose={() => setShowNewGameModal(false)}
+          onClose={() => {
+            setShowNewGameModal(false);
+            setPendingNewGameTeamId(null);
+          }}
           onStartNewGame={handleStartNewGame}
         />
       )}
@@ -3654,29 +3905,8 @@ export default function App() {
           }}
           onOpenRecoveryModal={() => setShowRecoveryModal(true)}
           onLoadGame={loadedGame => {
-            if (loadedGame.teamId) {
-              setActiveTeamId(loadedGame.teamId);
-              setActiveTeamIdState(loadedGame.teamId);
-            }
-            setTeams(getRegisteredTeams());
-            setGame(prev => {
-              const nextGame: Game = {
-                ...loadedGame,
-                updatedAt: loadedGame.updatedAt || new Date().toISOString(),
-                settings: {
-                  ...loadedGame.settings,
-                  courtMode: prev.settings?.courtMode || Boolean(loadedGame.settings?.courtMode),
-                },
-              };
-              persistGameSnapshotLocally(nextGame);
-              saveGameToLibrary(nextGame);
-              syncEngine.saveAndSyncMatch(nextGame, { immediate: true });
-              return nextGame;
-            });
-            setSelectedPlayerId(loadedGame.players.find(p => p.onCourt)?.id || loadedGame.players[0]?.id || null);
-            setLibraryGames(getSavedGamesFromStorage());
+            loadAndActivateMatch(loadedGame);
             setShowLibraryModal(false);
-            setActiveTab('live');
           }}
           onDeleteGame={handleDeleteMatchEverywhere}
           onMatchesUpdated={updatedMatches => {
@@ -3697,29 +3927,7 @@ export default function App() {
           onSaveTeam={handleSaveTeam}
           onDeleteTeam={handleDeleteTeam}
           onDeleteGame={handleDeleteMatchEverywhere}
-          onLoadGame={loadedGame => {
-            if (loadedGame.teamId) {
-              setActiveTeamId(loadedGame.teamId);
-              setActiveTeamIdState(loadedGame.teamId);
-            }
-            setGame(prev => {
-              const nextGame: Game = {
-                ...loadedGame,
-                players: ensureFivePlayersOnCourt(loadedGame.players, loadedGame.settings?.foulOutLimit || 5),
-                updatedAt: loadedGame.updatedAt || new Date().toISOString(),
-                settings: {
-                  ...loadedGame.settings,
-                  courtMode: prev.settings?.courtMode || Boolean(loadedGame.settings?.courtMode),
-                },
-              };
-              persistGameSnapshotLocally(nextGame);
-              saveGameToLibrary(nextGame);
-              syncEngine.saveAndSyncMatch(nextGame, { immediate: true });
-              return nextGame;
-            });
-            setSelectedPlayerId(loadedGame.players.find(p => p.onCourt)?.id || loadedGame.players[0]?.id || null);
-            setActiveTab('live');
-          }}
+          onLoadGame={loadedGame => loadAndActivateMatch(loadedGame)}
           onClose={() => setShowTeamModal(false)}
         />
       )}
@@ -3734,30 +3942,7 @@ export default function App() {
             setLibraryGames(getSavedGamesFromStorage());
             setShowCloudBackupModal(false);
           }}
-          onLoadGame={loadedGame => {
-            if (loadedGame.teamId) {
-              setActiveTeamId(loadedGame.teamId);
-              setActiveTeamIdState(loadedGame.teamId);
-            }
-            setTeams(getRegisteredTeams());
-            setGame(prev => {
-              const nextGame: Game = {
-                ...loadedGame,
-                updatedAt: loadedGame.updatedAt || new Date().toISOString(),
-                settings: {
-                  ...loadedGame.settings,
-                  courtMode: prev.settings?.courtMode || Boolean(loadedGame.settings?.courtMode),
-                },
-              };
-              persistGameSnapshotLocally(nextGame);
-              saveGameToLibrary(nextGame);
-              syncEngine.saveAndSyncMatch(nextGame, { immediate: true });
-              return nextGame;
-            });
-            setSelectedPlayerId(loadedGame.players.find(p => p.onCourt)?.id || loadedGame.players[0]?.id || null);
-            setLibraryGames(getSavedGamesFromStorage());
-            setActiveTab('live');
-          }}
+          onLoadGame={loadedGame => loadAndActivateMatch(loadedGame)}
         />
       )}
 
@@ -3827,16 +4012,7 @@ export default function App() {
           recordedTeams={teams}
           onClose={() => setShowRecoveryModal(false)}
           onRestoreGame={restoredGame => {
-            const stamped = {
-              ...restoredGame,
-              updatedAt: restoredGame.updatedAt || new Date().toISOString(),
-            };
-            persistGameSnapshotLocally(stamped);
-            setGame(stamped);
-            saveGameToLibrary(stamped);
-            syncEngine.saveAndSyncMatch(stamped, { immediate: true });
-            setLibraryGames(getSavedGamesFromStorage());
-            setActiveTab('live');
+            loadAndActivateMatch(restoredGame);
             setShowRecoveryModal(false);
           }}
           onMatchesUpdated={updatedMatches => {
@@ -3879,16 +4055,7 @@ export default function App() {
           currentGameId={game.id}
           soundEnabled={game.settings.soundEnabled}
           onClose={() => setShowLiveMatchesModal(false)}
-          onLoadGame={loadedGame => {
-            const stamped = {
-              ...loadedGame,
-              updatedAt: loadedGame.updatedAt || new Date().toISOString(),
-            };
-            persistGameSnapshotLocally(stamped);
-            setGame(stamped);
-            saveGameToLibrary(stamped);
-            setActiveTab('live');
-          }}
+          onLoadGame={loadedGame => loadAndActivateMatch(loadedGame)}
         />
       )}
 
@@ -3904,30 +4071,7 @@ export default function App() {
           setLibraryGames(updatedMatches);
           setTeams(updatedTeams);
         }}
-        onLoadGame={loadedGame => {
-          if (loadedGame.teamId) {
-            setActiveTeamId(loadedGame.teamId);
-            setActiveTeamIdState(loadedGame.teamId);
-          }
-          setTeams(getRegisteredTeams());
-          setGame(prev => {
-            const nextGame: Game = {
-              ...loadedGame,
-              updatedAt: new Date().toISOString(),
-              settings: {
-                ...loadedGame.settings,
-                courtMode: prev.settings?.courtMode || Boolean(loadedGame.settings?.courtMode),
-              },
-            };
-            persistGameSnapshotLocally(nextGame);
-            saveGameToLibrary(nextGame);
-            syncEngine.saveAndSyncMatch(nextGame, { immediate: true });
-            return nextGame;
-          });
-          setSelectedPlayerId(loadedGame.players.find(p => p.onCourt)?.id || loadedGame.players[0]?.id || null);
-          setLibraryGames(getSavedGamesFromStorage());
-          setActiveTab('live');
-        }}
+        onLoadGame={loadedGame => loadAndActivateMatch(loadedGame, { stampUpdatedAt: true })}
       />
 
       {/* Tactical Board Modal (Pizarra Táctica de Entrenador HTML5 Canvas) */}

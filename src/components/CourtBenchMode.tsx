@@ -14,7 +14,7 @@ import {
   ensureFivePlayersOnCourt,
 } from '../utils/statsCalculator';
 import { playSound, triggerHaptic } from '../utils/soundHaptics';
-import { saveGameToLibrary } from '../utils/libraryUtils';
+import { saveGameToLibrary, resolveGameTeamAssignment } from '../utils/libraryUtils';
 import { sendMatchToCoachPinety } from '../utils/pinetySync';
 import {
   Play,
@@ -119,6 +119,7 @@ interface CourtBenchModeProps {
   onOpenPWAInstall?: () => void;
   onOpenSettings?: () => void;
   onToggleBatterySaver?: () => void;
+  onGoToTeams?: () => void;
 }
 
 export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
@@ -150,6 +151,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
   onOpenPWAInstall,
   onOpenSettings,
   onToggleBatterySaver,
+  onGoToTeams,
 }) => {
   // Direct In-Game Substitution handler
   const handlePerformDirectSub = (playerOutId: string, playerInId: string) => {
@@ -276,7 +278,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
   }, [game.players, game.settings.quarterDurationMinutes, game.settings.totalQuarters]);
 
   const handleResetShotClock = (secs: 24 | 14) => {
-    if (isGameFinished) return;
+    if (isActionsLocked) return;
     triggerHaptic('medium', game.settings.vibrationEnabled);
     playSound('click', game.settings.soundEnabled);
     onUpdateGame(prev => ({
@@ -287,7 +289,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
   };
 
   const handleToggleShotClock = () => {
-    if (isGameFinished) return;
+    if (isActionsLocked) return;
     triggerHaptic('light', game.settings.vibrationEnabled);
     onUpdateGame(prev => ({
       ...prev,
@@ -432,7 +434,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
 
   // Adjust game seconds
   const adjustSeconds = (delta: number) => {
-    if (isGameFinished) return;
+    if (isActionsLocked) return;
     triggerHaptic('light', game.settings.vibrationEnabled);
     onUpdateGame(prev => {
       const maxSecs = prev.settings.quarterDurationMinutes * 60;
@@ -2718,7 +2720,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                 <span className="text-red-400 truncate max-w-[120px]">{game.awayTeamName}</span>
               </div>
               <p className="text-[11px] text-slate-300 pt-1">
-                Se guardará con todas las estadísticas individuales, carta de tiro y acta en tu Biblioteca.
+                Se guardará directamente en los <strong className="text-emerald-300">Partidos de {game.homeTeamName}</strong> con todas las estadísticas, carta de tiro y acta.
               </p>
             </div>
 
@@ -2738,8 +2740,8 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                   triggerHaptic('heavy', game.settings.vibrationEnabled);
 
                   const nowIso = new Date().toISOString();
-                  // Update game state to finished with clock at zero
-                  const finishedGame: Game = {
+                  // Resolve teamId & category so match lands directly inside its corresponding team
+                  const finishedGame = resolveGameTeamAssignment({
                     ...game,
                     status: 'finished',
                     isClockRunning: false,
@@ -2747,11 +2749,11 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                     currentSecondsRemaining: 0,
                     shotClockSeconds: 0,
                     updatedAt: nowIso,
-                  };
+                  });
 
-                  onUpdateGame(() => finishedGame);
-                  // Save directly to library and cloud
+                  // Save directly to library, team matches, and cloud
                   saveGameToLibrary(finishedGame);
+                  onUpdateGame(() => finishedGame);
 
                   // Guarantee cloud and autonomous server sync immediately
                   try {
@@ -2780,7 +2782,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                   setMatchClosedSuccess(true);
                   setTimeout(() => {
                     setMatchClosedSuccess(false);
-                  }, 3500);
+                  }, 5000);
                 }}
                 className="py-3 px-3 bg-red-600 hover:bg-red-500 active:bg-red-700 text-white font-black rounded-xl text-xs uppercase tracking-wider transition active:scale-95 flex items-center justify-center gap-1.5 shadow-lg shadow-red-950"
               >
@@ -2798,23 +2800,37 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
           <div className="flex items-center gap-2.5">
             <CheckCircle2 className="w-5 h-5 text-emerald-300 shrink-0" />
             <div className="flex flex-col text-left">
-              <span className="font-black text-white">¡Partido cerrado y guardado en almacenamiento local!</span>
-              <span className="text-[11px] text-emerald-100 font-sans">Datos a salvo. Pulsa "EDITAR" para retocar o empieza un nuevo partido.</span>
+              <span className="font-black text-white">¡Partido cerrado y guardado en {game.homeTeamName}!</span>
+              <span className="text-[11px] text-emerald-100 font-sans">Ya está disponible en Partidos del equipo. Pulsa "EDITAR" para retocar.</span>
             </div>
           </div>
-          {onOpenNewGameModal && (
-            <button
-              type="button"
-              onClick={() => {
-                setMatchClosedSuccess(false);
-                onOpenNewGameModal();
-              }}
-              className="px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-950 font-black rounded-xl text-xs flex items-center gap-1.5 shadow active:scale-95 transition"
-            >
-              <PlusCircle className="w-4 h-4 text-emerald-700" />
-              <span>EMPEZAR NUEVO PARTIDO</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {onGoToTeams && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMatchClosedSuccess(false);
+                  onGoToTeams();
+                }}
+                className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black rounded-xl text-xs flex items-center gap-1.5 shadow active:scale-95 transition"
+              >
+                <span>VER EN EQUIPO</span>
+              </button>
+            )}
+            {onOpenNewGameModal && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMatchClosedSuccess(false);
+                  onOpenNewGameModal();
+                }}
+                className="px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-950 font-black rounded-xl text-xs flex items-center gap-1.5 shadow active:scale-95 transition"
+              >
+                <PlusCircle className="w-4 h-4 text-emerald-700" />
+                <span>NUEVO PARTIDO</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 

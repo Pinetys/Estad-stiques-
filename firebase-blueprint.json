@@ -5,63 +5,131 @@
       "description": "Registered basketball club or team with roster and visual identity",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "category": { "type": "string" },
-        "season": { "type": "string" },
-        "primaryColor": { "type": "string" },
-        "logo": { "type": "string" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9._:\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 80 },
+        "season": { "type": "string", "maxLength": 40 },
+        "primaryColor": { "type": "string", "maxLength": 40 },
+        "logo": { "type": "string", "maxLength": 600000 },
         "roster": { "type": "array" },
-        "updatedAt": { "type": "string" }
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "name"]
     },
     "Game": {
       "title": "Game",
-      "description": "Recorded match with box scores, play events and live state",
+      "description": "Recorded or live basketball match with box scores, play events, clock state and settings",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "teamId": { "type": "string" },
-        "title": { "type": "string" },
-        "date": { "type": "string" },
-        "homeTeamName": { "type": "string" },
-        "awayTeamName": { "type": "string" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9._:\\-]+$" },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "maxLength": 160 },
+        "date": { "type": "string", "maxLength": 64 },
+        "location": { "type": "string", "maxLength": 160 },
+        "season": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "homeTeamName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "awayTeamName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "homeTeamLogo": { "type": "string", "maxLength": 600000 },
+        "awayTeamLogo": { "type": "string", "maxLength": 600000 },
+        "homeTeamColor": { "type": "string", "maxLength": 40 },
+        "awayTeamColor": { "type": "string", "maxLength": 40 },
         "homeScore": { "type": "number" },
         "awayScore": { "type": "number" },
-        "events": { "type": "array" },
+        "currentQuarter": { "type": "number" },
+        "currentSecondsRemaining": { "type": "number" },
+        "isClockRunning": { "type": "boolean" },
+        "homeTimeouts": { "type": "number" },
+        "awayTimeouts": { "type": "number" },
+        "homeQuarterFouls": { "type": "number" },
+        "awayQuarterFouls": { "type": "number" },
+        "shotClockSeconds": { "type": "number" },
+        "isShotClockRunning": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["setup", "live", "finished"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "settings": { "type": "object" },
         "players": { "type": "array" },
-        "status": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "awayPlayers": { "type": "array" },
+        "events": { "type": "array" },
+        "quarterScores": { "type": "array" }
       },
       "required": ["id", "homeTeamName", "awayTeamName"]
     },
     "ActiveMatchMetadata": {
       "title": "ActiveMatchMetadata",
-      "description": "Current active game pointer for multi-device synchronization",
+      "description": "Current active game pointer and connection check documents",
       "type": "object",
       "properties": {
-        "activeGameId": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "homeTeamName": { "type": "string" },
-        "awayTeamName": { "type": "string" },
+        "activeGameId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 80 },
+        "homeTeamName": { "type": "string", "maxLength": 120 },
+        "awayTeamName": { "type": "string", "maxLength": 120 },
         "homeScore": { "type": "number" },
-        "awayScore": { "type": "number" }
+        "awayScore": { "type": "number" },
+        "currentQuarter": { "type": "number" },
+        "currentSecondsRemaining": { "type": "number" },
+        "status": { "type": "string" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "lastPing": { "type": "string", "maxLength": 64 },
+        "platform": { "type": "string", "maxLength": 40 }
       }
     },
     "Subscriber": {
       "title": "Subscriber",
-      "description": "Club member or subscriber license profile",
+      "description": "Club member or subscriber commercial license profile",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "email": { "type": "string" },
-        "licenseKey": { "type": "string" },
-        "status": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9._:\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "club": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "licenseKey": { "type": "string", "maxLength": 80 },
+        "tier": { "type": "string", "enum": ["club_pro", "coach", "trial"] },
+        "tierLabel": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["active", "pending", "expired"] },
+        "subscribedAt": { "type": "string", "maxLength": 64 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "activeTeamsCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id"]
+      "required": ["id", "name", "licenseKey"]
+    },
+    "TacticalPlay": {
+      "title": "TacticalPlay",
+      "description": "Saved tactical basketball play with animation frames and instructional steps",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9._:\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["ataque", "defensa", "fondo", "banda", "transicion", "especial"] },
+        "ageCategory": { "type": "string", "maxLength": 80 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "frames": { "type": "array" },
+        "steps": { "type": "array" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name", "category", "frames"]
+    },
+    "CoachPinetySync": {
+      "title": "CoachPinetySync",
+      "description": "Synchronized match summary payload for Coach Pinety channel",
+      "type": "object",
+      "properties": {
+        "channelCode": { "type": "string", "maxLength": 80 },
+        "match": { "type": "object" },
+        "syncedAt": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["channelCode", "match"]
     }
   },
   "firestore": {
@@ -75,11 +143,19 @@
     },
     "/metadata/{docId}": {
       "schema": "ActiveMatchMetadata",
-      "description": "System and sync metadata documents"
+      "description": "System active_match pointer and connection_test document"
     },
     "/subscribers/{subscriberId}": {
       "schema": "Subscriber",
       "description": "Subscribers license collection"
+    },
+    "/tactical_plays/{playId}": {
+      "schema": "TacticalPlay",
+      "description": "Shared tactical board plays collection"
+    },
+    "/coach_pinety_sync/{matchId}": {
+      "schema": "CoachPinetySync",
+      "description": "Coach Pinety match synchronization collection"
     }
   }
 }

@@ -1,34 +1,249 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Teams collection
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared validation primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() > 0
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9._:\\-]+$');
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNumber(data, field, minVal, maxVal) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is bool;
+    }
+
+    function isOptBoundedList(data, field, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    // 1. Teams validation helper
+    function isValidTeam(data, teamId) {
+      return data.keys().hasAll(['id', 'name'])
+        && data.keys().hasOnly([
+          'id', 'name', 'category', 'season', 'primaryColor',
+          'logo', 'roster', 'createdAt', 'updatedAt'
+        ])
+        && data.id == teamId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptString(data, 'category', 80)
+        && isOptString(data, 'season', 40)
+        && isOptString(data, 'primaryColor', 40)
+        && isOptString(data, 'logo', 600000)
+        && isOptBoundedList(data, 'roster', 40)
+        && isOptString(data, 'createdAt', 64)
+        && isOptString(data, 'updatedAt', 64);
+    }
+
+    // 2. Matches validation helper
+    function isValidMatch(data, matchId) {
+      return data.keys().hasAll(['id', 'homeTeamName', 'awayTeamName'])
+        && data.keys().hasOnly([
+          'id', 'teamId', 'category', 'title', 'date', 'location',
+          'season', 'notes', 'createdAt', 'deletedAt', 'updatedAt',
+          'homeTeamName', 'awayTeamName', 'homeTeamLogo', 'awayTeamLogo',
+          'homeTeamColor', 'awayTeamColor', 'homeScore', 'awayScore',
+          'currentQuarter', 'currentSecondsRemaining', 'isClockRunning',
+          'homeTimeouts', 'awayTimeouts', 'homeQuarterFouls', 'awayQuarterFouls',
+          'shotClockSeconds', 'isShotClockRunning', 'status',
+          'settings', 'players', 'awayPlayers', 'events', 'quarterScores'
+        ])
+        && data.id == matchId
+        && isValidId(data.id)
+        && data.homeTeamName is string && data.homeTeamName.size() >= 1 && data.homeTeamName.size() <= 120
+        && data.awayTeamName is string && data.awayTeamName.size() >= 1 && data.awayTeamName.size() <= 120
+        && isOptString(data, 'teamId', 128)
+        && isOptString(data, 'category', 80)
+        && isOptString(data, 'title', 160)
+        && isOptString(data, 'date', 64)
+        && isOptString(data, 'location', 160)
+        && isOptString(data, 'season', 40)
+        && isOptString(data, 'notes', 2000)
+        && isOptString(data, 'homeTeamLogo', 600000)
+        && isOptString(data, 'awayTeamLogo', 600000)
+        && isOptString(data, 'homeTeamColor', 40)
+        && isOptString(data, 'awayTeamColor', 40)
+        && isOptNumber(data, 'homeScore', 0, 500)
+        && isOptNumber(data, 'awayScore', 0, 500)
+        && isOptNumber(data, 'currentQuarter', 1, 20)
+        && isOptNumber(data, 'currentSecondsRemaining', 0, 3600)
+        && isOptBool(data, 'isClockRunning')
+        && isOptNumber(data, 'homeTimeouts', 0, 20)
+        && isOptNumber(data, 'awayTimeouts', 0, 20)
+        && isOptNumber(data, 'homeQuarterFouls', 0, 99)
+        && isOptNumber(data, 'awayQuarterFouls', 0, 99)
+        && isOptNumber(data, 'shotClockSeconds', 0, 60)
+        && isOptBool(data, 'isShotClockRunning')
+        && (!('status' in data) || data.status in ['setup', 'live', 'finished'])
+        && isOptString(data, 'createdAt', 64)
+        && isOptString(data, 'updatedAt', 64)
+        && isOptString(data, 'deletedAt', 64)
+        && (!('settings' in data) || data.settings == null || data.settings is map)
+        && isOptBoundedList(data, 'players', 40)
+        && isOptBoundedList(data, 'awayPlayers', 40)
+        && isOptBoundedList(data, 'events', 2500)
+        && isOptBoundedList(data, 'quarterScores', 12);
+    }
+
+    // 3. Metadata validation helper (only known system sync docs)
+    function isValidActiveMatchMeta(data) {
+      return data.keys().hasAll(['activeGameId', 'homeTeamName', 'awayTeamName'])
+        && data.keys().hasOnly([
+          'activeGameId', 'title', 'category', 'homeTeamName', 'awayTeamName',
+          'homeScore', 'awayScore', 'currentQuarter', 'currentSecondsRemaining',
+          'status', 'updatedAt'
+        ])
+        && isValidId(data.activeGameId)
+        && isOptString(data, 'title', 160)
+        && isOptString(data, 'category', 80)
+        && data.homeTeamName is string && data.homeTeamName.size() <= 120
+        && data.awayTeamName is string && data.awayTeamName.size() <= 120
+        && isOptNumber(data, 'homeScore', 0, 500)
+        && isOptNumber(data, 'awayScore', 0, 500)
+        && isOptNumber(data, 'currentQuarter', 1, 20)
+        && isOptNumber(data, 'currentSecondsRemaining', 0, 3600)
+        && (!('status' in data) || data.status in ['setup', 'live', 'finished'])
+        && isOptString(data, 'updatedAt', 64);
+    }
+
+    function isValidConnectionTest(data) {
+      return data.keys().hasOnly(['lastPing', 'platform', 'status'])
+        && isOptString(data, 'lastPing', 64)
+        && isOptString(data, 'platform', 40)
+        && isOptString(data, 'status', 40);
+    }
+
+    function isValidMetadata(data, docId) {
+      return (docId == 'active_match' && isValidActiveMatchMeta(data))
+        || (docId == 'connection_test' && isValidConnectionTest(data));
+    }
+
+    // 4. Subscribers validation helper
+    function isValidSubscriber(data, subscriberId) {
+      return data.keys().hasAll(['id', 'name', 'licenseKey'])
+        && data.keys().hasOnly([
+          'id', 'name', 'userName', 'club', 'email', 'phone',
+          'licenseKey', 'tier', 'tierLabel', 'status',
+          'subscribedAt', 'expiresAt', 'activeTeamsCount', 'updatedAt'
+        ])
+        && data.id == subscriberId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptString(data, 'userName', 120)
+        && isOptString(data, 'club', 120)
+        && isOptString(data, 'email', 160)
+        && isOptString(data, 'phone', 40)
+        && data.licenseKey is string && data.licenseKey.size() >= 3 && data.licenseKey.size() <= 80
+        && (!('tier' in data) || data.tier in ['club_pro', 'coach', 'trial'])
+        && isOptString(data, 'tierLabel', 80)
+        && (!('status' in data) || data.status in ['active', 'pending', 'expired'])
+        && isOptString(data, 'subscribedAt', 64)
+        && isOptString(data, 'expiresAt', 64)
+        && isOptNumber(data, 'activeTeamsCount', 0, 200)
+        && isOptString(data, 'updatedAt', 64);
+    }
+
+    // 5. Tactical Plays validation helper
+    function isValidTacticalPlay(data, playId) {
+      return data.keys().hasAll(['id', 'name', 'category', 'frames'])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'category', 'ageCategory',
+          'teamId', 'frames', 'steps', 'createdAt', 'updatedAt'
+        ])
+        && data.id == playId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptString(data, 'description', 2000)
+        && data.category in ['ataque', 'defensa', 'fondo', 'banda', 'transicion', 'especial']
+        && isOptString(data, 'ageCategory', 80)
+        && isOptString(data, 'teamId', 128)
+        && data.frames is list && data.frames.size() <= 40
+        && isOptBoundedList(data, 'steps', 40)
+        && (!('createdAt' in data) || data.createdAt is number || (data.createdAt is string && data.createdAt.size() <= 64))
+        && (!('updatedAt' in data) || data.updatedAt is number || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    // 6. Coach Pinety Sync validation helper
+    function isValidCoachPinetySync(data) {
+      return data.keys().hasAll(['channelCode', 'match'])
+        && data.keys().hasOnly(['channelCode', 'match', 'syncedAt', 'timestamp'])
+        && data.channelCode is string && data.channelCode.size() >= 1 && data.channelCode.size() <= 80
+        && data.match is map
+        && data.match.keys().hasAll(['rival', 'date', 'scoreUs', 'scoreThem', 'category', 'players'])
+        && data.match.keys().hasOnly(['rival', 'date', 'scoreUs', 'scoreThem', 'category', 'players'])
+        && data.match.rival is string && data.match.rival.size() <= 120
+        && data.match.date is string && data.match.date.size() <= 64
+        && data.match.category is string && data.match.category.size() <= 80
+        && data.match.scoreUs is number && data.match.scoreUs >= 0 && data.match.scoreUs <= 500
+        && data.match.scoreThem is number && data.match.scoreThem >= 0 && data.match.scoreThem <= 500
+        && data.match.players is list && data.match.players.size() <= 40
+        && isOptString(data, 'syncedAt', 64)
+        && isOptNumber(data, 'timestamp', 0, 9999999999999);
+    }
+
+    // Collection rules (tablet/PC/follower SDK clients operate without Firebase Auth)
     match /teams/{teamId} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(teamId);
+      allow create, update: if isValidId(teamId) && isValidTeam(incoming(), teamId);
     }
-    
-    // Matches collection
+
     match /matches/{matchId} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(matchId);
+      allow create, update: if isValidId(matchId) && isValidMatch(incoming(), matchId);
     }
-    
-    // App state / sync metadata
+
     match /metadata/{docId} {
-      allow read, write: if true;
+      allow get: if docId in ['active_match', 'connection_test'];
+      allow list: if false;
+      allow create, update: if docId in ['active_match', 'connection_test'] && isValidMetadata(incoming(), docId);
+      allow delete: if false;
     }
 
-    // Subscribers collection
     match /subscribers/{subscriberId} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(subscriberId);
+      allow create, update: if isValidId(subscriberId) && isValidSubscriber(incoming(), subscriberId);
     }
 
-    // Tactical Plays collection (Pizarra Táctica compartida / permanente)
     match /tactical_plays/{playId} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(playId);
+      allow create, update: if isValidId(playId) && isValidTacticalPlay(incoming(), playId);
     }
 
-    // Coach Pinety Sync collection (Direct Cloud Sync without 405 error)
     match /coach_pinety_sync/{matchId} {
-      allow read, write: if true;
+      allow get: if isValidId(matchId);
+      allow list: if false;
+      allow create, update: if isValidId(matchId) && isValidCoachPinetySync(incoming());
+      allow delete: if false;
     }
   }
 }

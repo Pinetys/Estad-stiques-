@@ -65,6 +65,154 @@ export function areCategoriesCompatible(catA?: string, catB?: string): boolean {
 }
 
 /**
+ * Normalizes club/team names by removing accents, punctuation, and common prefixes (CB, Club, etc.)
+ * so slight naming differences like "Brafa" vs "CB Brafa" still match within compatible categories.
+ */
+export function normalizeClubName(name?: string): string {
+  if (!name) return '';
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[.\-_/()]+/g, ' ')
+    .replace(/\b(c\s*b|club|basquet|basket|cd|ud|ae|ce|seccio|esportiva)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function areClubNamesCompatible(homeName?: string, teamName?: string): boolean {
+  const aRaw = (homeName || '').toLowerCase().trim();
+  const bRaw = (teamName || '').toLowerCase().trim();
+  if (!aRaw || !bRaw) return false;
+  if (aRaw === bRaw) return true;
+
+  const aNorm = normalizeClubName(homeName);
+  const bNorm = normalizeClubName(teamName);
+  if (!aNorm || !bNorm) return false;
+  if (aNorm === bNorm) return true;
+
+  // Allow prefix/containment when specific enough (e.g. "brafa" vs "brafa senior")
+  if (aNorm.length >= 4 && bNorm.length >= 4) {
+    if (aNorm.includes(bNorm) || bNorm.includes(aNorm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves the best owning TeamProfile for a match when teamId is missing or orphan.
+ */
+export function resolveOwningTeamForGame(
+  game: Game,
+  teams: TeamProfile[],
+  activeTeamId?: string
+): TeamProfile | null {
+  if (!game || !teams || teams.length === 0) return null;
+
+  // 1. Authoritative match if teamId exists in registered teams
+  if (game.teamId) {
+    const exactTeam = teams.find(t => t.id === game.teamId);
+    if (exactTeam) {
+      return exactTeam;
+    }
+  }
+
+  const gameHome = (game.homeTeamName || '').toLowerCase().trim();
+  const isGenericHome =
+    !gameHome ||
+    gameHome === 'local' ||
+    gameHome === 'equipo local' ||
+    gameHome === 'mi equipo';
+  const gameFamily = classifyAgeCategory(`${game.category || ''} ${game.title || ''} ${game.homeTeamName || ''}`);
+  const gameCatLower = (game.category || '').toLowerCase().trim();
+
+  let bestTeam: TeamProfile | null = null;
+  let bestScore = 0;
+
+  teams.forEach(team => {
+    const tName = (team.name || '').toLowerCase().trim();
+    const tCatLower = (team.category || '').toLowerCase().trim();
+    const teamFamily = classifyAgeCategory(`${team.category || ''} ${team.name || ''}`);
+
+    // Hard category barrier unless categories are unknown
+    if (gameFamily !== 'unknown' && teamFamily !== 'unknown' && gameFamily !== teamFamily) {
+      return;
+    }
+    if (tCatLower && gameCatLower && !areCategoriesCompatible(tCatLower, gameCatLower)) {
+      return;
+    }
+
+    let score = 0;
+
+    // Exact or normalized club name match
+    if (gameHome && tName && gameHome === tName) {
+      score += 10;
+    } else if (areClubNamesCompatible(game.homeTeamName, team.name)) {
+      score += 7;
+    }
+
+    // Category match bonuses
+    if (gameCatLower && tCatLower && gameCatLower === tCatLower) {
+      score += 6;
+    } else if (gameFamily !== 'unknown' && teamFamily === gameFamily) {
+      score += 4;
+    }
+
+    // Roster matching bonus
+    const rosterIds = new Set((team.roster || []).map(p => p.id));
+    const rosterKeys = new Set(
+      (team.roster || []).map(p => `${p.number}_${(p.name || '').toLowerCase().trim()}`)
+    );
+    let rosterMatchCount = 0;
+    (game.players || []).forEach(p => {
+      const key = `${p.number}_${(p.name || '').toLowerCase().trim()}`;
+      if ((p.id && rosterIds.has(p.id)) || rosterKeys.has(key)) {
+        rosterMatchCount++;
+      }
+    });
+    score += rosterMatchCount * 3;
+
+    // Active team tiebreaker when generic home name or compatible category
+    if (activeTeamId && team.id === activeTeamId) {
+      if (isGenericHome || score > 0 || teams.length === 1) {
+        score += 3;
+      }
+    }
+
+    // Single team fallback if category is compatible
+    if (teams.length === 1 && score === 0) {
+      score += 2;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestTeam = team;
+    }
+  });
+
+  if (bestTeam && bestScore >= 6) {
+    return bestTeam;
+  }
+
+  // Fallback: if single compatible team or active team matches compatible category with generic name
+  if (bestTeam && teams.length === 1 && bestScore >= 2) {
+    return bestTeam;
+  }
+  if (isGenericHome && activeTeamId) {
+    const active = teams.find(t => t.id === activeTeamId);
+    if (active) {
+      const activeFamily = classifyAgeCategory(`${active.category || ''} ${active.name || ''}`);
+      if (gameFamily === 'unknown' || activeFamily === 'unknown' || gameFamily === activeFamily) {
+        return active;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Strict check to determine if a match belongs to a specific team.
  * Protects against cross-contamination caused by team switching, shared club names,
  * missing teamIds, or dorsal collisions between Junior and Infantil.
@@ -77,9 +225,8 @@ export function isGameForTeam(
   if (!game || !team) return false;
 
   const tId = team.id;
-  const tName = (team.name || '').toLowerCase().trim();
   const teamFamily = classifyAgeCategory(`${team.category || ''} ${team.name || ''}`);
-  
+
   // Extract game family from game fields (category and title only, NEVER awayTeamName / rival)
   let gameFamily = classifyAgeCategory(`${game.category || ''} ${game.title || ''}`);
   if (gameFamily === 'unknown' && game.teamId && allRegisteredTeams.length > 0) {
@@ -95,24 +242,24 @@ export function isGameForTeam(
     return true;
   }
 
-  // If the game has a DIFFERENT registered teamId, it belongs to that other team
+  // If the game has a DIFFERENT *existing* registered teamId, it belongs to that other team
+  // (Notice: if taggedTeam doesn't exist in allRegisteredTeams, game.teamId is an orphan ID -> fall through to name/roster matching!)
   if (game.teamId && game.teamId !== tId) {
-    // Only exception: if it has no players for tagged team and >= 2 for this team
-    if (
-      (teamFamily === 'unknown' || gameFamily === 'unknown' || teamFamily === gameFamily) &&
-      team.roster &&
-      team.roster.length >= 2
-    ) {
-      const teamRosterIds = new Set((team.roster || []).map(p => p.id));
-      const teamRosterKeys = new Set(
-        (team.roster || []).map(p => `${p.number}_${(p.name || '').toLowerCase().trim()}`)
-      );
-      const matchesCount = (game.players || []).filter(
-        p => (p.id && teamRosterIds.has(p.id)) || teamRosterKeys.has(`${p.number}_${(p.name || '').toLowerCase().trim()}`)
-      ).length;
-      if (matchesCount >= 2) {
-        const taggedTeam = allRegisteredTeams.find(ot => ot.id === game.teamId);
-        if (taggedTeam) {
+    const taggedTeam = allRegisteredTeams.find(ot => ot.id === game.teamId);
+    if (taggedTeam) {
+      if (
+        (teamFamily === 'unknown' || gameFamily === 'unknown' || teamFamily === gameFamily) &&
+        team.roster &&
+        team.roster.length >= 2
+      ) {
+        const teamRosterIds = new Set((team.roster || []).map(p => p.id));
+        const teamRosterKeys = new Set(
+          (team.roster || []).map(p => `${p.number}_${(p.name || '').toLowerCase().trim()}`)
+        );
+        const matchesCount = (game.players || []).filter(
+          p => (p.id && teamRosterIds.has(p.id)) || teamRosterKeys.has(`${p.number}_${(p.name || '').toLowerCase().trim()}`)
+        ).length;
+        if (matchesCount >= 2) {
           const taggedKeys = new Set(
             (taggedTeam.roster || []).map(p => `${p.number}_${(p.name || '').toLowerCase().trim()}`)
           );
@@ -125,14 +272,20 @@ export function isGameForTeam(
           }
         }
       }
+      return false;
     }
-    return false;
   }
 
-  // 2. HARD CATEGORY BARRIER for unassigned/legacy games:
+  // 2. HARD CATEGORY BARRIER for unassigned/orphan games:
   // If the game is clearly Infantil and the team is Junior (or vice-versa),
   // they cannot be the same team unless explicitly assigned by teamId.
   if (teamFamily !== 'unknown' && gameFamily !== 'unknown' && teamFamily !== gameFamily) {
+    return false;
+  }
+
+  const tCat = (team.category || '').toLowerCase().trim();
+  const gameCat = (game.category || '').toLowerCase().trim();
+  if (tCat && gameCat && tCat !== gameCat && !areCategoriesCompatible(tCat, gameCat)) {
     return false;
   }
 
@@ -152,26 +305,33 @@ export function isGameForTeam(
     }
   });
 
-  // 5. Legacy game without teamId
-  const gameHome = (game.homeTeamName || '').toLowerCase().trim();
-  if (gameHome !== tName) {
-    return false;
+  // 4. Club name compatibility check (allows "Brafa" <-> "CB Brafa" etc.)
+  const nameCompatible = areClubNamesCompatible(game.homeTeamName, team.name);
+  if (!nameCompatible) {
+    // Allow if strong roster match (>= 2 players) AND same category family
+    return matchingPlayersCount >= 2;
   }
 
-  // Categories must match / be compatible
-  if (teamFamily !== 'unknown' && gameFamily !== 'unknown' && teamFamily !== gameFamily) {
-    return false;
+  // If another registered team clearly owns this game better via resolveOwningTeamForGame, defer to that team
+  if (allRegisteredTeams.length > 1) {
+    const resolvedOwner = resolveOwningTeamForGame(game, allRegisteredTeams);
+    if (resolvedOwner && resolvedOwner.id !== tId) {
+      return false;
+    }
   }
 
-  const tCat = (team.category || '').toLowerCase().trim();
-  const gameCat = (game.category || '').toLowerCase().trim();
-  if (tCat && gameCat && tCat !== gameCat && !areCategoriesCompatible(tCat, gameCat)) {
-    return false;
-  }
-
-  // If team has roster and game has players, verify at least 1 player matches
-  if (team.roster && team.roster.length > 0 && gamePlayers.length > 0) {
-    return matchingPlayersCount > 0;
+  // If name matches and categories are compatible, verify at least 1 player matches ONLY when
+  // another sibling team exists with the same club & category family that DOES match players
+  if (team.roster && team.roster.length > 0 && gamePlayers.length > 0 && matchingPlayersCount === 0) {
+    const siblingMatchesPlayers = allRegisteredTeams.some(other => {
+      if (other.id === tId) return false;
+      if (!areClubNamesCompatible(game.homeTeamName, other.name)) return false;
+      if (!areCategoriesCompatible(other.category, game.category)) return false;
+      const otherIds = new Set((other.roster || []).map(p => p.id));
+      const otherKeys = new Set((other.roster || []).map(p => `${p.number}_${(p.name || '').toLowerCase().trim()}`));
+      return gamePlayers.some(p => (p.id && otherIds.has(p.id)) || otherKeys.has(`${p.number}_${(p.name || '').toLowerCase().trim()}`));
+    });
+    if (siblingMatchesPlayers) return false;
   }
 
   return true;
@@ -191,15 +351,21 @@ export function getMatchesForTeam(
   const seenIds = new Set<string>();
   const matches: Game[] = [];
 
-  // Consider current game ONLY IF it strictly belongs to this team and has actual stats recorded
+  // Consider current game ONLY IF it belongs to this team and has actual stats recorded or is finished
   const candidates: Game[] = [...games];
   if (currentGame && isGameForTeam(currentGame, team, allTeams)) {
     const isBlankUnplayed =
+      currentGame.status !== 'finished' &&
       currentGame.events.length === 0 &&
       currentGame.homeScore === 0 &&
       currentGame.awayScore === 0;
-    if (!isBlankUnplayed && !isDemoGame(currentGame) && !candidates.some(g => g.id === currentGame.id)) {
-      candidates.push(currentGame);
+    if (!isBlankUnplayed && !isDemoGame(currentGame)) {
+      const existingIdx = candidates.findIndex(g => g.id === currentGame.id);
+      if (existingIdx >= 0) {
+        candidates[existingIdx] = currentGame;
+      } else {
+        candidates.push(currentGame);
+      }
     }
   }
 
@@ -222,7 +388,7 @@ export function getMatchesForTeam(
 
 /**
  * Audit and sanitize library games to heal any cross-contamination caused
- * by previous team-switching bugs.
+ * by previous team-switching bugs or orphan/missing teamIds.
  */
 export function sanitizeAndIsolateLibraryGames(
   games: Game[],
@@ -235,10 +401,13 @@ export function sanitizeAndIsolateLibraryGames(
   let changed = false;
   const sanitized: Game[] = [];
   const seenSignatures = new Set<string>();
+  let activeTeamId: string | undefined;
+  try {
+    activeTeamId = localStorage.getItem('basketstats_active_team_id_v2') || undefined;
+  } catch {}
 
   games.forEach(game => {
     const current = { ...game };
-    const gameFamily = classifyAgeCategory(`${current.category || ''} ${current.title || ''}`);
 
     // If the game already has a valid registered teamId, respect it directly!
     const existingRegisteredTeam = teams.find(t => t.id === current.teamId);
@@ -252,86 +421,31 @@ export function sanitizeAndIsolateLibraryGames(
         changed = true;
       }
     } else {
-      // Find the true owning team
-      let bestTeam: TeamProfile | null = null;
-      let bestMatchScore = 0;
-
-      teams.forEach(team => {
-        const teamFamily = classifyAgeCategory(`${team.category || ''} ${team.name || ''}`);
-
-        // HARD BARRIER: An Infantil game can NEVER be assigned to a Junior team if unassigned
-        if (gameFamily !== 'unknown' && teamFamily !== 'unknown' && gameFamily !== teamFamily) {
-          return;
-        }
-
-        const rosterIds = new Set((team.roster || []).map(p => p.id));
-        const rosterKeys = new Set(
-          (team.roster || []).map(p => `${p.number}_${(p.name || '').toLowerCase().trim()}`)
-        );
-        let matchCount = 0;
-        (current.players || []).forEach(p => {
-          const key = `${p.number}_${(p.name || '').toLowerCase().trim()}`;
-          if ((p.id && rosterIds.has(p.id)) || rosterKeys.has(key)) {
-            matchCount++;
-          }
-        });
-
-        // Bonus if team name matches
-        if (
-          current.homeTeamName &&
-          current.homeTeamName.toLowerCase().trim() === team.name.toLowerCase().trim()
-        ) {
-          matchCount += 2;
-        }
-
-        // Bonus if category family matches
-        if (gameFamily !== 'unknown' && teamFamily === gameFamily) {
-          matchCount += 3;
-        }
-
-        if (matchCount > bestMatchScore) {
-          bestMatchScore = matchCount;
-          bestTeam = team;
-        }
-      });
-
-      if (bestTeam && bestMatchScore >= 2) {
-        const targetTeam: TeamProfile = bestTeam;
-        if (current.teamId !== targetTeam.id) {
-          current.teamId = targetTeam.id;
+      // Find the true owning team (handles both missing teamId and orphan/deleted teamId)
+      const resolvedTeam = resolveOwningTeamForGame(current, teams, activeTeamId);
+      if (resolvedTeam) {
+        if (current.teamId !== resolvedTeam.id) {
+          current.teamId = resolvedTeam.id;
           changed = true;
         }
-        if (current.homeTeamName !== targetTeam.name) {
-          current.homeTeamName = targetTeam.name;
+        if (!current.homeTeamName || current.homeTeamName === 'Local' || current.homeTeamName === 'Equipo Local') {
+          current.homeTeamName = resolvedTeam.name;
           changed = true;
         }
-        if (targetTeam.category && !current.category) {
-          current.category = targetTeam.category;
-          changed = true;
-        }
-      } else if (!current.teamId && teams.length > 0) {
-        // Fallback by name & category compatibility
-        const matchByName = teams.find(
-          t =>
-            t.name.toLowerCase().trim() === (current.homeTeamName || '').toLowerCase().trim() &&
-            areCategoriesCompatible(t.category, current.category)
-        );
-        if (matchByName) {
-          current.teamId = matchByName.id;
-          if (!current.category) {
-            current.category = matchByName.category;
-          }
+        if (resolvedTeam.category && !current.category) {
+          current.category = resolvedTeam.category;
           changed = true;
         }
       }
     }
 
-    // Deduplicate exact clones created by any previous team switch bug
+    // Deduplicate exact clones created by any previous team switch bug (preserve distinct opponents!)
     const pSig = (current.players || [])
       .slice(0, 3)
       .map(p => p.number)
       .join('-');
-    const signature = `${current.teamId}_${current.date}_${current.homeScore}_${current.awayScore}_${current.events?.length || 0}_${pSig}`;
+    const oppSig = (current.awayTeamName || '').toLowerCase().trim();
+    const signature = `${current.teamId}_${oppSig}_${current.date}_${current.homeScore}_${current.awayScore}_${current.events?.length || 0}_${pSig}`;
 
     if (seenSignatures.has(signature)) {
       changed = true;

@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { Game, PlayerBoxScore } from '../types';
-import { calculatePlayerStats, calculateTeamStats } from '../utils/statsCalculator';
+import { calculatePlayerStats, calculateTeamStats, formatMinutesPlayed } from '../utils/statsCalculator';
+import { parsePlayerMinutesPlayedSeconds } from '../utils/libraryUtils';
 import { downloadActaPdf, shareActaPdf } from '../utils/actaPdfGenerator';
 import { playSound, triggerHaptic } from '../utils/soundHaptics';
 import { PlayerShotMap } from './PlayerShotMap';
@@ -37,6 +38,10 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
     calculatePlayerStats(p, game.events)
   );
   const teamStats = calculateTeamStats(game.players, game.events, game.homeTeamName);
+  const totalTeamMinutesSeconds = game.players.reduce(
+    (sum, p) => sum + parsePlayerMinutesPlayedSeconds(p.minutesPlayedSeconds, p.quarterSeconds),
+    0
+  );
 
   // Opponent scoring breakdown from events
   const opponentEvents = game.events.filter(e => e.isOpponentAction && e.pointsAdded > 0);
@@ -431,7 +436,7 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
                     </td>
                     {showMinutes && (
                       <td className="border border-neutral-300 p-1 text-center font-bold text-amber-900 bg-amber-100">
-                        200'
+                        {formatMinutesPlayed(totalTeamMinutesSeconds)}
                       </td>
                     )}
                     <td colSpan={5} className="border border-neutral-300 p-1 text-center">

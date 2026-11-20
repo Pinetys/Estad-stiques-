@@ -199,7 +199,7 @@ export const CourtLandscapeHeader: React.FC<CourtLandscapeHeaderProps> = ({
   };
 
   const handleNextQuarter = () => {
-    if (game.currentQuarter < 6 && onSelectQuarter) {
+    if (game.currentQuarter < totalQ + 3 && onSelectQuarter) {
       playSound('click', game.settings.soundEnabled);
       triggerHaptic('light', game.settings.vibrationEnabled);
       onSelectQuarter(game.currentQuarter + 1);

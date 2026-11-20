@@ -627,11 +627,13 @@ async function startServer() {
             if (existing) {
               const exEvCount = existing.events?.length || 0;
               const inEvCount = m.events?.length || 0;
-              if (inEvCount >= exEvCount) {
-                serverDb.matches[m.id] = { ...m, updatedAt: new Date().toISOString() };
+              const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+              const inUpdated = m.updatedAt ? new Date(m.updatedAt).getTime() : 0;
+              if (inUpdated > exUpdated || (inEvCount >= exEvCount && (!exUpdated || inUpdated >= exUpdated))) {
+                serverDb.matches[m.id] = { ...m, updatedAt: m.updatedAt || new Date().toISOString() };
               }
             } else {
-              serverDb.matches[m.id] = { ...m, updatedAt: new Date().toISOString() };
+              serverDb.matches[m.id] = { ...m, updatedAt: m.updatedAt || new Date().toISOString() };
             }
             addedMatches++;
           }
@@ -642,8 +644,10 @@ async function startServer() {
         const existing = serverDb.matches[currentMatch.id];
         const exEvCount = existing?.events?.length || 0;
         const inEvCount = currentMatch.events?.length || 0;
-        if (inEvCount >= exEvCount || !existing) {
-          serverDb.matches[currentMatch.id] = { ...currentMatch, updatedAt: new Date().toISOString() };
+        const exUpdated = existing?.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const inUpdated = currentMatch.updatedAt ? new Date(currentMatch.updatedAt).getTime() : 0;
+        if (!existing || inUpdated > exUpdated || (inEvCount >= exEvCount && (!exUpdated || inUpdated >= exUpdated))) {
+          serverDb.matches[currentMatch.id] = { ...currentMatch, updatedAt: currentMatch.updatedAt || new Date().toISOString() };
         }
         if (currentMatch.status === 'live' || (currentMatch.events && currentMatch.events.length > 0)) {
           serverDb.activeMatch = serverDb.matches[currentMatch.id];
