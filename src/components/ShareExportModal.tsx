@@ -1,18 +1,30 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Game } from '../types';
 import { calculatePlayerStats, calculateTeamStats, exportGameToCSV, generateShareText } from '../utils/statsCalculator';
 import { downloadActaPdf, shareActaPdf } from '../utils/actaPdfGenerator';
 import { playSound, triggerHaptic } from '../utils/soundHaptics';
-import { Share2, Copy, Download, Printer, Check, MessageCircle, FileText, FileJson, BarChart3, Target, Clock } from 'lucide-react';
+import { Share2, Copy, Download, Printer, Check, MessageCircle, FileText, FileJson, BarChart3, Target, Clock, ClipboardList } from 'lucide-react';
 
 interface ShareExportModalProps {
   game: Game;
   onClose: () => void;
+  onUpdateCoachNotes?: (notes: string) => void;
 }
 
-export const ShareExportModal: React.FC<ShareExportModalProps> = ({ game, onClose }) => {
+export const ShareExportModal: React.FC<ShareExportModalProps> = ({ game, onClose, onUpdateCoachNotes }) => {
   const [copied, setCopied] = useState(false);
   const [pdfToast, setPdfToast] = useState<string | null>(null);
+  const [coachNotes, setCoachNotes] = useState<string>(game.notes || '');
+
+  useEffect(() => {
+    setCoachNotes(game.notes || '');
+  }, [game.id]);
+
+  const handleNotesChange = (val: string) => {
+    const clipped = val.slice(0, 2000);
+    setCoachNotes(clipped);
+    onUpdateCoachNotes?.(clipped);
+  };
 
   const playerStats = game.players.map(p => calculatePlayerStats(p, game.events));
   const teamStats = calculateTeamStats(game.players, game.events, game.homeTeamName);
@@ -58,6 +70,18 @@ export const ShareExportModal: React.FC<ShareExportModalProps> = ({ game, onClos
     triggerHaptic('medium', game.settings.vibrationEnabled);
     setPdfToast('¡Acta con Minutos Jugados descargada!');
     setTimeout(() => setPdfToast(null), 2500);
+  };
+
+  const handleDownloadCoachReportPdf = () => {
+    downloadActaPdf(game, {
+      showMinutes: true,
+      includeCoachNotesAndPeriodCharts: true,
+      coachNotes,
+    });
+    playSound('score', game.settings.soundEnabled);
+    triggerHaptic('medium', game.settings.vibrationEnabled);
+    setPdfToast('¡Reporte PDF con Notas y Tiros por Periodo descargado!');
+    setTimeout(() => setPdfToast(null), 2800);
   };
 
   const handleSharePdf = async () => {
@@ -302,8 +326,36 @@ export const ShareExportModal: React.FC<ShareExportModalProps> = ({ game, onClos
           </div>
         </div>
 
+        {/* Notas del Entrenador para Reporte PDF */}
+        <div className="bg-[#071328] border border-indigo-500/40 rounded-xl p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] font-mono">
+            <span className="font-bold uppercase tracking-wider text-indigo-200 flex items-center gap-1.5">
+              <ClipboardList className="w-3.5 h-3.5 text-indigo-400" />
+              Notas del entrenador (para Reporte PDF)
+            </span>
+            <span className="text-slate-400">{coachNotes.length}/2000</span>
+          </div>
+          <textarea
+            value={coachNotes}
+            onChange={e => handleNotesChange(e.target.value)}
+            rows={2}
+            placeholder="Añade notas tácticas o comentarios del partido para incluirlos en el reporte PDF..."
+            className="w-full rounded-lg bg-[#0B1C3D] border border-[#203a70] focus:border-indigo-400 focus:outline-none px-2.5 py-1.5 text-xs text-white placeholder:text-slate-400 resize-y min-h-[48px]"
+          />
+        </div>
+
         {/* Quick Share Buttons */}
         <div className="grid grid-cols-2 gap-2 font-mono">
+          {/* Reporte PDF Acta + Notas + Tiros por Periodo */}
+          <button
+            onClick={handleDownloadCoachReportPdf}
+            className="p-2.5 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 active:from-indigo-700 active:to-violet-700 text-white font-black rounded-xl flex items-center justify-center gap-1.5 text-xs uppercase shadow-md transition col-span-2 border border-indigo-400/70 active:scale-[0.99]"
+            title="Descargar reporte PDF del acta oficial con Notas del entrenador y gráficos de tiro resumidos por cada periodo"
+          >
+            <ClipboardList className="w-4 h-4 text-indigo-200" />
+            <span>Reporte PDF: Acta + Notas y Tiros por Periodo</span>
+          </button>
+
           {/* Acta con Minutos Jugados (PDF) */}
           <button
             onClick={handleDownloadPdfWithMinutes}

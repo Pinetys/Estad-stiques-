@@ -55,6 +55,8 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
   const [filterCourtOnly, setFilterCourtOnly] = useState<boolean>(false);
   const [manualCodeInput, setManualCodeInput] = useState<string>('');
   const [visiblePlaysCount, setVisiblePlaysCount] = useState<number>(() => Math.max(150, (game.events?.length || 0) + 20));
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [displaySeconds, setDisplaySeconds] = useState<number>(game.currentSecondsRemaining ?? 600);
 
   // Total Quarters (e.g. Escola 8m = 6 cuartos)
   const matchTotalQuarters = (game.category?.toLowerCase().includes('escola') || game.settings?.quarterDurationMinutes === 8)
@@ -160,7 +162,20 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
   // Update last sync time whenever game changes
   useEffect(() => {
     setLastSyncTime(new Date());
-  }, [safeEvents.length, game.homeScore, game.awayScore, game.currentSecondsRemaining, game.currentQuarter]);
+  }, [safeEvents.length, game.homeScore, game.awayScore, game.currentSecondsRemaining, game.currentQuarter, game.updatedAt]);
+
+  // Smooth display-only clock countdown while live clock is running (always snaps to synced authoritative seconds)
+  useEffect(() => {
+    setDisplaySeconds(game.currentSecondsRemaining ?? 600);
+  }, [game.currentSecondsRemaining, game.currentQuarter, game.status, game.updatedAt]);
+
+  useEffect(() => {
+    if (!game.isClockRunning || game.status !== 'live') return;
+    const timer = setInterval(() => {
+      setDisplaySeconds(prev => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [game.isClockRunning, game.status, game.currentSecondsRemaining, game.updatedAt]);
 
   // Statistics for home team
   const homeStats = useMemo(
@@ -790,7 +805,9 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
             title="Conectado y actualizándose en tiempo real desde la mesa de pista"
           >
             <Radio className="w-3 h-3 text-emerald-400 animate-pulse shrink-0" />
-            <span className="hidden md:inline">Actualización en vivo</span>
+            <span className="hidden md:inline">
+              En vivo · {lastSyncTime.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            </span>
             <span className="md:hidden">En vivo</span>
           </div>
 
@@ -798,11 +815,20 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
           {onRefresh && (
             <button
               type="button"
-              onClick={onRefresh}
-              className="p-1.5 rounded-lg bg-[#142347] hover:bg-[#1E3461] text-slate-300 hover:text-white border border-[#27457C] transition active:scale-95"
+              onClick={async () => {
+                setIsRefreshing(true);
+                try {
+                  await onRefresh();
+                  setLastSyncTime(new Date());
+                } finally {
+                  setIsRefreshing(false);
+                }
+              }}
+              disabled={isRefreshing}
+              className="p-1.5 rounded-lg bg-[#142347] hover:bg-[#1E3461] text-slate-300 hover:text-white border border-[#27457C] transition active:scale-95 disabled:opacity-60"
               title="Actualizar datos ahora"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-cyan-300' : ''}`} />
             </button>
           )}
 
@@ -870,7 +896,7 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
               {/* Game Clock Display */}
               <div className="flex items-center gap-1.5 px-3 py-1 rounded-xl bg-black/60 border border-amber-500/40 text-amber-400 font-scoreboard font-black text-xl sm:text-2xl tracking-widest shadow-inner">
                 <Clock className="w-4 h-4 text-amber-400/80 shrink-0" />
-                <MasterClockNumber secondsRemaining={game.currentSecondsRemaining} isFinished={isGameOver} />
+                <MasterClockNumber secondsRemaining={displaySeconds} isFinished={isGameOver} />
               </div>
             </div>
           </div>

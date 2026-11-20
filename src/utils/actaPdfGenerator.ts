@@ -3,12 +3,24 @@ import { Game, PlayerBoxScore } from '../types';
 import { calculatePlayerStats, calculateTeamStats } from './statsCalculator';
 import { getShotCoordinates } from '../components/PlayerShotMap';
 
+export interface OfficialActaPdfOptions {
+  showMinutes?: boolean;
+  includeCoachNotesAndPeriodCharts?: boolean;
+  coachNotes?: string;
+}
+
 /**
  * Generates an official, beautifully structured FIBA/FEB-compliant PDF match sheet (Acta Oficial)
  * using pure vector rendering in jsPDF for 100% reliable mobile downloading and sharing.
  */
-export function generateOfficialActaPdf(game: Game, options?: { showMinutes?: boolean }): jsPDF {
+export function generateOfficialActaPdf(game: Game, options?: OfficialActaPdfOptions): jsPDF {
   const showMinutes = Boolean(options?.showMinutes);
+  const includeCoachReport = Boolean(options?.includeCoachNotesAndPeriodCharts);
+  const coachNotesText = (options?.coachNotes !== undefined ? options.coachNotes : game.notes) || '';
+  const periodSummaries = buildPeriodSummaries(game);
+  const coachPagesCount = includeCoachReport ? Math.max(1, Math.ceil(periodSummaries.length / 4)) : 0;
+  const totalPages = 2 + coachPagesCount;
+
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -354,13 +366,27 @@ export function generateOfficialActaPdf(game: Game, options?: { showMinutes?: bo
   y += 22;
   doc.setFontSize(6.5);
   doc.setTextColor(140, 140, 140);
-  doc.text(`Generado automáticamente por BasketStats PRO el ${new Date().toLocaleString('es-ES')} | ID: ${game.id} | Pág. 1 de 2`, pageWidth / 2, y, { align: 'center' });
+  doc.text(`Generado automáticamente por BasketStats PRO el ${new Date().toLocaleString('es-ES')} | ID: ${game.id} | Pág. 1 de ${totalPages}`, pageWidth / 2, y, { align: 'center' });
 
   // =========================================================================
   // PAGE 2: MAPA Y CARTA DE TIROS DEL EQUIPO (METIDOS Y FALLADOS)
   // =========================================================================
   doc.addPage('a4', 'portrait');
-  renderTeamShotChartPage(doc, game, teamStats);
+  renderTeamShotChartPage(doc, game, teamStats, 2, totalPages);
+
+  // =========================================================================
+  // PAGE 3+: REPORTE DEL ENTRENADOR (NOTAS + GRÁFICOS DE TIRO POR PERIODO)
+  // =========================================================================
+  if (includeCoachReport) {
+    renderCoachNotesAndPeriodShotChartsPages(
+      doc,
+      game,
+      coachNotesText,
+      periodSummaries,
+      3,
+      totalPages
+    );
+  }
 
   return doc;
 }
@@ -534,7 +560,7 @@ function renderTeamShootingSummaryBlock(doc: jsPDF, startY: number, pageWidth: n
 /**
  * Renders the official FIBA Team Shot Chart on Page 2 with vector graphics
  */
-function renderTeamShotChartPage(doc: jsPDF, game: Game, teamStats: any) {
+function renderTeamShotChartPage(doc: jsPDF, game: Game, teamStats: any, pageNum = 2, totalPages = 2) {
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
   let y = 14;
@@ -854,15 +880,494 @@ function renderTeamShotChartPage(doc: jsPDF, game: Game, teamStats: any) {
   doc.setFontSize(6.5);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(140, 140, 140);
-  doc.text(`Página 2 de 2 • BasketStats PRO Carta de Tiro Oficial • Generado: ${new Date().toLocaleString('es-ES')}`, pageWidth / 2, pageHeight - 8, { align: 'center' });
+  doc.text(`Página ${pageNum} de ${totalPages} • BasketStats PRO Carta de Tiro Oficial • Generado: ${new Date().toLocaleString('es-ES')}`, pageWidth / 2, pageHeight - 8, { align: 'center' });
+}
+
+export interface PeriodShootingSummary {
+  quarter: number;
+  label: string;
+  title: string;
+  homePoints: number;
+  awayPoints: number;
+  twoMade: number;
+  twoAtt: number;
+  twoPct: number;
+  threeMade: number;
+  threeAtt: number;
+  threePct: number;
+  ftMade: number;
+  ftAtt: number;
+  ftPct: number;
+  fgMade: number;
+  fgAtt: number;
+  fgPct: number;
+  paintMade: number;
+  paintAtt: number;
+  shots: any[];
+}
+
+export function buildPeriodSummaries(game: Game): PeriodShootingSummary[] {
+  const events = game.events || [];
+  const maxEventQ = events.reduce((max, e) => Math.max(max, Number(e.quarter || 1)), 1);
+  const totalQ = Math.max(
+    game.settings?.totalQuarters || 4,
+    game.currentQuarter || 1,
+    game.quarterScores?.length || 0,
+    maxEventQ
+  );
+
+  const periods: PeriodShootingSummary[] = [];
+  for (let q = 1; q <= totalQ; q++) {
+    const qs = (game.quarterScores || []).find(item => item.quarter === q);
+    const label = qs?.quarterLabel || (q <= 4 ? `${q}C` : `PR${q - 4}`);
+    const title = q <= 4 ? `${q}º CUARTO (${label})` : `PRÓRROGA ${q - 4} (${label})`;
+    const qEvents = events.filter(e => (e.quarter || 1) === q);
+
+    const twoMade = qEvents.filter(e => !e.isOpponentAction && e.actionType === '2PM').length;
+    const twoMissed = qEvents.filter(e => !e.isOpponentAction && e.actionType === '2PA').length;
+    const twoAtt = twoMade + twoMissed;
+
+    const threeMade = qEvents.filter(e => !e.isOpponentAction && e.actionType === '3PM').length;
+    const threeMissed = qEvents.filter(e => !e.isOpponentAction && e.actionType === '3PA').length;
+    const threeAtt = threeMade + threeMissed;
+
+    const ftMade = qEvents.filter(e => !e.isOpponentAction && e.actionType === 'FTM').length;
+    const ftMissed = qEvents.filter(e => !e.isOpponentAction && e.actionType === 'FTA').length;
+    const ftAtt = ftMade + ftMissed;
+
+    const fgMade = twoMade + threeMade;
+    const fgAtt = twoAtt + threeAtt;
+
+    const shots = qEvents.filter(e => !e.isOpponentAction && ['2PM', '2PA', '3PM', '3PA'].includes(e.actionType));
+    const paintShots = shots.filter(s => {
+      const c = getShotCoordinates(s);
+      return c.y <= 38 && c.x >= 33 && c.x <= 67;
+    });
+    const paintMade = paintShots.filter(s => ['2PM', '3PM'].includes(s.actionType)).length;
+
+    const eventHomePts = qEvents.filter(e => !e.isOpponentAction).reduce((s, e) => s + (e.pointsAdded || 0), 0);
+    const eventAwayPts = qEvents.filter(e => e.isOpponentAction).reduce((s, e) => s + (e.pointsAdded || 0), 0);
+
+    const homePoints = qs && (qs.home > 0 || eventHomePts === 0) ? qs.home : eventHomePts;
+    const awayPoints = qs && (qs.away > 0 || eventAwayPts === 0) ? qs.away : eventAwayPts;
+
+    periods.push({
+      quarter: q,
+      label,
+      title,
+      homePoints,
+      awayPoints,
+      twoMade,
+      twoAtt,
+      twoPct: twoAtt > 0 ? Math.round((twoMade / twoAtt) * 100) : 0,
+      threeMade,
+      threeAtt,
+      threePct: threeAtt > 0 ? Math.round((threeMade / threeAtt) * 100) : 0,
+      ftMade,
+      ftAtt,
+      ftPct: ftAtt > 0 ? Math.round((ftMade / ftAtt) * 100) : 0,
+      fgMade,
+      fgAtt,
+      fgPct: fgAtt > 0 ? Math.round((fgMade / fgAtt) * 100) : 0,
+      paintMade,
+      paintAtt: paintShots.length,
+      shots,
+    });
+  }
+
+  return periods;
+}
+
+function drawMiniFibaShotCourt(
+  doc: jsPDF,
+  courtX: number,
+  courtY: number,
+  courtW: number,
+  shots: any[]
+): number {
+  const courtH = (courtW * 93.3) / 100;
+
+  // Hardwood floor background
+  doc.setFillColor(238, 222, 194);
+  doc.setDrawColor(160, 130, 95);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(courtX, courtY, courtW, courtH, 1.2, 1.2, 'FD');
+
+  // Subtle floor planks
+  doc.setDrawColor(228, 211, 182);
+  doc.setLineWidth(0.1);
+  for (let py = courtY + 3; py < courtY + courtH; py += 3.5) {
+    doc.line(courtX + 0.6, py, courtX + courtW - 0.6, py);
+  }
+
+  // Paint area
+  const paintW = (32.6 / 100) * courtW;
+  const paintH = (38.6 / 93.3) * courtH;
+  const paintX = courtX + (33.7 / 100) * courtW;
+  const paintY = courtY + (2 / 93.3) * courtH;
+  doc.setFillColor(220, 194, 158);
+  doc.setDrawColor(150, 120, 88);
+  doc.setLineWidth(0.2);
+  doc.rect(paintX, paintY, paintW, paintH, 'FD');
+
+  // Free throw circle
+  doc.setDrawColor(130, 102, 74);
+  doc.circle(courtX + courtW / 2, courtY + (40.6 / 93.3) * courtH, (12 / 100) * courtW, 'S');
+
+  // 3-Point line & arc
+  doc.setDrawColor(234, 88, 12);
+  doc.setLineWidth(0.3);
+  const left3pX = courtX + (8 / 100) * courtW;
+  const right3pX = courtX + (92 / 100) * courtW;
+  const cornerY = courtY + (28 / 93.3) * courtH;
+  doc.line(left3pX, courtY + (2 / 93.3) * courtH, left3pX, cornerY);
+  doc.line(right3pX, courtY + (2 / 93.3) * courtH, right3pX, cornerY);
+
+  const hoopX = courtX + courtW / 2;
+  const hoopY = courtY + (11 / 93.3) * courtH;
+  const arcR = (43.5 / 100) * courtW;
+  for (let ang = -68; ang < 68; ang += 6) {
+    const r1 = (ang * Math.PI) / 180;
+    const r2 = ((ang + 6) * Math.PI) / 180;
+    doc.line(
+      hoopX + arcR * Math.sin(r1),
+      hoopY + arcR * Math.cos(r1),
+      hoopX + arcR * Math.sin(r2),
+      hoopY + arcR * Math.cos(r2)
+    );
+  }
+
+  // Backboard & rim
+  doc.setDrawColor(30, 41, 59);
+  doc.setLineWidth(0.45);
+  doc.line(courtX + (40 / 100) * courtW, courtY + (8 / 93.3) * courtH, courtX + (60 / 100) * courtW, courtY + (8 / 93.3) * courtH);
+  doc.setDrawColor(234, 88, 12);
+  doc.setLineWidth(0.35);
+  doc.circle(hoopX, hoopY, Math.max(0.7, (2.6 / 100) * courtW), 'S');
+
+  if (shots.length === 0) {
+    doc.setFontSize(5.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(120, 105, 85);
+    doc.text('Sin tiros de campo', courtX + courtW / 2, courtY + courtH * 0.62, { align: 'center' });
+    return courtH;
+  }
+
+  shots.forEach((shot, sIdx) => {
+    const coords = getShotCoordinates(shot, sIdx);
+    const smX = courtX + (coords.x / 100) * courtW;
+    const smY = courtY + (coords.y / 93.3) * courtH;
+    const isMade = ['2PM', '3PM'].includes(shot.actionType);
+
+    if (isMade) {
+      doc.setFillColor(16, 185, 129);
+      doc.setDrawColor(6, 78, 59);
+      doc.setLineWidth(0.2);
+      doc.circle(smX, smY, 1.35, 'FD');
+      if (shot.playerNumber !== undefined) {
+        doc.setTextColor(255, 255, 255);
+        doc.setFontSize(3.2);
+        doc.setFont('helvetica', 'bold');
+        doc.text(String(shot.playerNumber), smX, smY + 0.55, { align: 'center' });
+      }
+    } else {
+      doc.setDrawColor(220, 38, 38);
+      doc.setLineWidth(0.45);
+      doc.line(smX - 1.0, smY - 1.0, smX + 1.0, smY + 1.0);
+      doc.line(smX - 1.0, smY + 1.0, smX + 1.0, smY - 1.0);
+    }
+  });
+
+  return courtH;
+}
+
+function renderCoachNotesAndPeriodShotChartsPages(
+  doc: jsPDF,
+  game: Game,
+  coachNotes: string,
+  periods: PeriodShootingSummary[],
+  startPageNum: number,
+  totalPages: number
+) {
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const totalChunks = Math.max(1, Math.ceil(periods.length / 4));
+
+  for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+    doc.addPage('a4', 'portrait');
+    const pageNum = startPageNum + chunkIdx;
+    const chunkPeriods = periods.slice(chunkIdx * 4, (chunkIdx + 1) * 4);
+    let y = 14;
+
+    // 1. TOP BANNER
+    doc.setFillColor(20, 24, 33);
+    doc.rect(10, y, pageWidth - 20, 22, 'F');
+
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12.5);
+    doc.text(
+      chunkIdx === 0
+        ? 'INFORME DEL ENTRENADOR • NOTAS Y TIROS POR PERIODO'
+        : 'INFORME DEL ENTRENADOR • GRÁFICOS DE TIRO (CONTINUACIÓN)',
+      pageWidth / 2,
+      y + 8,
+      { align: 'center' }
+    );
+
+    doc.setFontSize(8.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(220, 220, 220);
+    doc.text(
+      `${game.homeTeamName} vs ${game.awayTeamName}  |  Categoría: ${game.category || 'Oficial'}  |  Fecha: ${game.date}  |  Marcador: ${game.homeScore} - ${game.awayScore}`,
+      pageWidth / 2,
+      y + 14.5,
+      { align: 'center' }
+    );
+
+    doc.setFontSize(7.5);
+    doc.setTextColor(249, 115, 22);
+    doc.text('VALORACIÓN TÁCTICA DEL CUERPO TÉCNICO Y EFECTIVIDAD POR CUARTOS', pageWidth / 2, y + 19.5, { align: 'center' });
+
+    y += 26;
+
+    // 2. COACH NOTES SECTION (on first report page)
+    if (chunkIdx === 0) {
+      doc.setFillColor(30, 41, 59);
+      doc.rect(10, y, pageWidth - 20, 5.5, 'F');
+      doc.setFontSize(8);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(255, 255, 255);
+      doc.text('NOTAS DEL ENTRENADOR', 14, y + 3.9);
+      doc.setFontSize(6.5);
+      doc.setTextColor(203, 213, 225);
+      doc.text(`Partido: ${game.homeTeamName} vs ${game.awayTeamName}`, pageWidth - 14, y + 3.9, { align: 'right' });
+
+      y += 6.5;
+
+      const trimmedNotes = coachNotes.trim();
+      const maxTextWidth = pageWidth - 28;
+      doc.setFontSize(8.5);
+      doc.setFont('helvetica', 'normal');
+      const wrappedLines: string[] = trimmedNotes ? doc.splitTextToSize(trimmedNotes, maxTextWidth) : [];
+      const visibleLines = wrappedLines.slice(0, 10);
+      const lineHeight = 4.3;
+      const boxHeight = trimmedNotes
+        ? Math.max(26, Math.min(52, visibleLines.length * lineHeight + 8))
+        : 28;
+
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(195, 205, 220);
+      doc.setLineWidth(0.35);
+      doc.roundedRect(10, y, pageWidth - 20, boxHeight, 1.5, 1.5, 'FD');
+
+      if (trimmedNotes) {
+        doc.setTextColor(15, 23, 42);
+        visibleLines.forEach((line, i) => {
+          doc.text(line, 14, y + 5.8 + i * lineHeight);
+        });
+      } else {
+        doc.setFontSize(7.5);
+        doc.setTextColor(120, 130, 145);
+        doc.text(
+          'Sin observaciones escritas. Espacio reservado para notas tácticas, ajustes y comentarios del entrenador:',
+          14,
+          y + 5.5
+        );
+        doc.setDrawColor(220, 226, 235);
+        doc.setLineWidth(0.2);
+        for (let r = 1; r <= 3; r++) {
+          const lineY = y + 6 + r * 6;
+          doc.line(14, lineY, pageWidth - 14, lineY);
+        }
+      }
+
+      y += boxHeight + 5;
+    }
+
+    // 3. PERIOD SHOT CHARTS HEADER
+    doc.setFillColor(20, 24, 33);
+    doc.rect(10, y, pageWidth - 20, 5.5, 'F');
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(255, 255, 255);
+    doc.text('GRÁFICOS DE TIRO RESUMIDOS POR CADA PERIODO', 14, y + 3.9);
+    doc.setFontSize(6.5);
+    doc.setTextColor(249, 115, 22);
+    doc.text('Metidos (Verde)  •  Fallados (Rojo X)  •  T2 / T3 / TL / TC%', pageWidth - 14, y + 3.9, { align: 'right' });
+
+    y += 8;
+
+    // 4. 2x2 GRID OF PERIOD CARDS
+    const colGap = 4;
+    const rowGap = 4;
+    const cardW = (pageWidth - 20 - colGap) / 2;
+    const reservedBottom = chunkIdx === totalChunks - 1 ? 26 : 16;
+    const availableH = pageHeight - reservedBottom - y;
+    const rowsInChunk = chunkPeriods.length > 2 ? 2 : 1;
+    const cardH = Math.min(86, Math.max(64, (availableH - (rowsInChunk - 1) * rowGap) / rowsInChunk));
+
+    chunkPeriods.forEach((p, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const cx = 10 + col * (cardW + colGap);
+      const cy = y + row * (cardH + rowGap);
+
+      // Card Frame
+      doc.setFillColor(250, 251, 253);
+      doc.setDrawColor(205, 213, 225);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(cx, cy, cardW, cardH, 1.5, 1.5, 'FD');
+
+      // Card Header Bar
+      doc.setFillColor(30, 41, 59);
+      doc.rect(cx, cy, cardW, 6.5, 'F');
+      doc.setFontSize(7);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(255, 255, 255);
+      doc.text(p.title, cx + 3, cy + 4.4);
+
+      doc.setFontSize(6.8);
+      doc.setTextColor(251, 191, 36);
+      doc.text(`Parcial: ${p.homePoints} - ${p.awayPoints}`, cx + cardW - 3, cy + 4.4, { align: 'right' });
+
+      // Mini Shot Court on the Left
+      const courtMaxH = cardH - 12;
+      const courtW = Math.min(44, (courtMaxH * 100) / 93.3);
+      const courtX = cx + 2.5;
+      const courtY = cy + 8.5;
+      drawMiniFibaShotCourt(doc, courtX, courtY, courtW, p.shots);
+
+      // Right Column: Shooting Metrics & Progress Bars
+      const statsX = courtX + courtW + 3;
+      const statsW = cx + cardW - statsX - 2.5;
+      let sy = cy + 10.5;
+
+      // Highlight Pill: Period Field Goal % & Points
+      doc.setFillColor(239, 246, 255);
+      doc.setDrawColor(191, 219, 254);
+      doc.setLineWidth(0.2);
+      doc.roundedRect(statsX, sy - 2, statsW, 9.5, 1, 1, 'FD');
+
+      doc.setFontSize(6);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(30, 64, 175);
+      doc.text('TC DEL PERIODO', statsX + 2, sy + 1.4);
+      doc.setFontSize(8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(`${p.fgMade}/${p.fgAtt} (${p.fgPct}%)`, statsX + 2, sy + 5.7);
+
+      doc.setFontSize(7.5);
+      doc.setTextColor(234, 88, 12);
+      doc.text(`${p.homePoints} PTS`, statsX + statsW - 2, sy + 5.5, { align: 'right' });
+
+      sy += 11.5;
+
+      const bars = [
+        {
+          label: 'T2 (2 Pts)',
+          val: `${p.twoMade}/${p.twoAtt}`,
+          pct: p.twoPct,
+          color: [37, 99, 235] as [number, number, number],
+          track: [219, 234, 254] as [number, number, number],
+        },
+        {
+          label: 'T3 (Triples)',
+          val: `${p.threeMade}/${p.threeAtt}`,
+          pct: p.threePct,
+          color: [16, 185, 129] as [number, number, number],
+          track: [209, 250, 229] as [number, number, number],
+        },
+        {
+          label: 'TL (Libres)',
+          val: `${p.ftMade}/${p.ftAtt}`,
+          pct: p.ftPct,
+          color: [245, 158, 11] as [number, number, number],
+          track: [254, 243, 199] as [number, number, number],
+        },
+      ];
+
+      const barStep = cardH >= 74 ? 11.2 : 9.6;
+      bars.forEach(b => {
+        doc.setFontSize(6);
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(71, 85, 105);
+        doc.text(b.label, statsX, sy);
+
+        doc.setTextColor(b.color[0], b.color[1], b.color[2]);
+        doc.text(`${b.val} (${b.pct}%)`, statsX + statsW, sy, { align: 'right' });
+
+        const trackY = sy + 1.6;
+        doc.setFillColor(b.track[0], b.track[1], b.track[2]);
+        doc.roundedRect(statsX, trackY, statsW, 2.2, 0.6, 0.6, 'F');
+
+        if (b.pct > 0) {
+          const fillW = Math.max(1.2, (statsW * Math.min(100, b.pct)) / 100);
+          doc.setFillColor(b.color[0], b.color[1], b.color[2]);
+          doc.roundedRect(statsX, trackY, fillW, 2.2, 0.6, 0.6, 'F');
+        }
+        sy += barStep;
+      });
+
+      // Zone breakdown footer inside card
+      sy += 1;
+      doc.setDrawColor(226, 232, 240);
+      doc.line(statsX, sy - 2, statsX + statsW, sy - 2);
+      doc.setFontSize(5.7);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(51, 65, 85);
+      const paintPct = p.paintAtt > 0 ? Math.round((p.paintMade / p.paintAtt) * 100) : 0;
+      doc.text(`Pintura: ${p.paintMade}/${p.paintAtt} (${paintPct}%)`, statsX, sy + 1.5);
+      doc.text(`Tiros mapa: ${p.shots.length}`, statsX + statsW, sy + 1.5, { align: 'right' });
+    });
+
+    // 5. COMPARATIVE EVOLUTION STRIP AT BOTTOM OF LAST COACH REPORT PAGE
+    if (chunkIdx === totalChunks - 1) {
+      const stripY = pageHeight - 23;
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.25);
+      doc.roundedRect(10, stripY, pageWidth - 20, 10, 1.2, 1.2, 'FD');
+
+      doc.setFontSize(6.2);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(30, 41, 59);
+      doc.text('EVOLUCIÓN POR PERIODO:', 13, stripY + 4);
+
+      const summaryLine = periods
+        .map(p => `${p.label}: ${p.homePoints}-${p.awayPoints} | TC ${p.fgMade}/${p.fgAtt} (${p.fgPct}%)`)
+        .join('   •   ');
+      doc.setFontSize(6);
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(71, 85, 105);
+      doc.text(summaryLine.slice(0, 125), 13, stripY + 7.8);
+    }
+
+    // Footer
+    doc.setFontSize(6.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(140, 140, 140);
+    doc.text(
+      `Página ${pageNum} de ${totalPages} • BasketStats PRO Informe Técnico del Entrenador • Generado: ${new Date().toLocaleString('es-ES')}`,
+      pageWidth / 2,
+      pageHeight - 8,
+      { align: 'center' }
+    );
+  }
 }
 
 /**
  * Downloads the official Acta PDF directly to device (works seamlessly on iOS Safari, Android Chrome, and Desktop)
  */
-export function downloadActaPdf(game: Game, options?: { showMinutes?: boolean }) {
+export function downloadActaPdf(game: Game, options?: OfficialActaPdfOptions) {
   const doc = generateOfficialActaPdf(game, options);
-  const prefix = options?.showMinutes ? 'Acta_Con_Minutos_' : 'Acta_';
+  const prefix = options?.includeCoachNotesAndPeriodCharts
+    ? options?.showMinutes
+      ? 'Reporte_Entrenador_Minutos_'
+      : 'Reporte_Entrenador_'
+    : options?.showMinutes
+      ? 'Acta_Con_Minutos_'
+      : 'Acta_';
   const fileName = `${prefix}${game.homeTeamName.replace(/\s+/g, '_')}_vs_${game.awayTeamName.replace(/\s+/g, '_')}_${game.date.replace(/\//g, '-')}.pdf`;
   
   // Use Blob download method for maximum mobile compatibility
@@ -882,9 +1387,15 @@ export function downloadActaPdf(game: Game, options?: { showMinutes?: boolean })
 /**
  * Shares the official Acta PDF using native mobile share sheet (WhatsApp, Telegram, AirDrop, Mail, Save)
  */
-export async function shareActaPdf(game: Game, options?: { showMinutes?: boolean }): Promise<{ success: boolean; method: 'native' | 'whatsapp_fallback' | 'download_fallback' }> {
+export async function shareActaPdf(game: Game, options?: OfficialActaPdfOptions): Promise<{ success: boolean; method: 'native' | 'whatsapp_fallback' | 'download_fallback' }> {
   const doc = generateOfficialActaPdf(game, options);
-  const prefix = options?.showMinutes ? 'Acta_Con_Minutos_' : 'Acta_';
+  const prefix = options?.includeCoachNotesAndPeriodCharts
+    ? options?.showMinutes
+      ? 'Reporte_Entrenador_Minutos_'
+      : 'Reporte_Entrenador_'
+    : options?.showMinutes
+      ? 'Acta_Con_Minutos_'
+      : 'Acta_';
   const fileName = `${prefix}${game.homeTeamName.replace(/\s+/g, '_')}_vs_${game.awayTeamName.replace(/\s+/g, '_')}_${game.date.replace(/\//g, '-')}.pdf`;
   const blob = doc.output('blob');
   const file = new File([blob], fileName, { type: 'application/pdf' });
@@ -893,8 +1404,8 @@ export async function shareActaPdf(game: Game, options?: { showMinutes?: boolean
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try {
       await navigator.share({
-        title: `Acta Oficial${options?.showMinutes ? ' (con minutos)' : ''}: ${game.homeTeamName} vs ${game.awayTeamName}`,
-        text: `Adjunto el acta oficial ${options?.showMinutes ? 'con minutos jugados ' : ''}del partido ${game.homeTeamName} ${game.homeScore} - ${game.awayScore} ${game.awayTeamName} (${game.date}).`,
+        title: `${options?.includeCoachNotesAndPeriodCharts ? 'Reporte Técnico Acta Oficial' : 'Acta Oficial'}${options?.showMinutes ? ' (con minutos)' : ''}: ${game.homeTeamName} vs ${game.awayTeamName}`,
+        text: `Adjunto el ${options?.includeCoachNotesAndPeriodCharts ? 'reporte PDF oficial con notas del entrenador y gráficos por periodo ' : 'acta oficial '}${options?.showMinutes ? '(con minutos jugados) ' : ''}del partido ${game.homeTeamName} ${game.homeScore} - ${game.awayScore} ${game.awayTeamName} (${game.date}).`,
         files: [file],
       });
       return { success: true, method: 'native' };

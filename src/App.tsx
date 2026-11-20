@@ -75,6 +75,7 @@ import {
   isFirebaseConfigured,
   testFirebaseConnection,
   subscribeToMatches,
+  subscribeToMatch,
   subscribeToTeams,
   subscribeToActiveMatchMetadata,
   syncMatchToCloud,
@@ -214,7 +215,8 @@ function hasRecordedMatchActivity(g?: Game | null): boolean {
     (typeof g.currentSecondsRemaining === 'number' && g.currentSecondsRemaining < initialSecs) ||
     anyMinutes ||
     (g.awayTeamName && g.awayTeamName !== 'Equipo Rival') ||
-    (g.awayPlayers && g.awayPlayers.length > 0)
+    (g.awayPlayers && g.awayPlayers.length > 0) ||
+    Boolean(g.notes && g.notes.trim().length > 0)
   );
 }
 
@@ -450,7 +452,7 @@ export default function App() {
   } | null>(null);
 
   useEffect(() => {
-    if (!game.isClockRunning || game.status !== 'live') {
+    if (!game.isClockRunning || game.status !== 'live' || deviceRole === 'spectator' || deviceRole === 'monitor') {
       clockSessionRef.current = null;
       return;
     }
@@ -560,7 +562,7 @@ export default function App() {
     return () => {
       clearInterval(intervalId);
     };
-  }, [game.isClockRunning, game.status, clockRefreshIntervalMs]);
+  }, [game.isClockRunning, game.status, clockRefreshIntervalMs, deviceRole]);
 
   // Check and dispatch Service Worker push notifications for crucial live match events (clutch final 2 mins, overtime, etc.)
   useEffect(() => {
@@ -628,8 +630,8 @@ export default function App() {
         return validGame;
       });
 
-      // Save loaded game to local library
-      saveGameToLibrary(validGame);
+      // Persist loaded game locally only (spectator devices must never write back to cloud/server)
+      upsertLibraryMatchSyncOnly(validGame);
       setLibraryGames(getSavedGamesFromStorage());
 
       // Set syncEngine active watched match ID for real-time background tracking
@@ -651,32 +653,34 @@ export default function App() {
       return true;
     };
 
-    // 1. Try by transfer code if present
-    if (normalizedPair) {
-      try {
-        const loadedGame = await syncEngine.fetchGameByTransferCode(normalizedPair);
-        if (applyLoadedGame(loadedGame, `PIN Code: ${normalizedPair}`)) return;
-      } catch (err: any) {
-        console.warn('Auto pair code error:', err);
+    // When QR provides both PIN and matchId (or either), query all remote sources and pick strictly freshest
+    const candidates: Game[] = [];
+    const collectValid = (raw: any, label: string) => {
+      if (!raw) return;
+      const val = validateQRGameData(raw, label);
+      if (val.isValid && val.game) {
+        candidates.push(val.game);
       }
-    }
+    };
 
-    // 2. Try by matchId from server
-    if (normalizedMatchId) {
-      try {
-        const loadedGame = await syncEngine.fetchGameById(normalizedMatchId);
-        if (applyLoadedGame(loadedGame, `Server matchId: ${normalizedMatchId}`)) return;
-      } catch (err) {
-        console.warn('Server matchId fetch error:', err);
-      }
+    await Promise.all([
+      normalizedPair
+        ? syncEngine.fetchGameByTransferCode(normalizedPair).then(g => collectValid(g, `PIN: ${normalizedPair}`)).catch(() => {})
+        : Promise.resolve(),
+      normalizedMatchId
+        ? syncEngine.fetchGameById(normalizedMatchId).then(g => collectValid(g, `ID: ${normalizedMatchId}`)).catch(() => {})
+        : Promise.resolve(),
+      normalizedMatchId
+        ? fetchMatchFromCloud(normalizedMatchId).then(g => collectValid(g, `Cloud: ${normalizedMatchId}`)).catch(() => {})
+        : Promise.resolve(),
+    ]);
 
-      // 3. Try from Cloud Firestore by matchId (for GitHub Pages & serverless hosting)
-      try {
-        const cloudGame = await fetchMatchFromCloud(normalizedMatchId);
-        if (applyLoadedGame(cloudGame, `Firestore matchId: ${normalizedMatchId}`)) return;
-      } catch (err) {
-        console.warn('Cloud matchId fetch error:', err);
+    if (candidates.length > 0) {
+      let freshest = candidates[0];
+      for (let i = 1; i < candidates.length; i++) {
+        freshest = resolveFreshestMatch(freshest, candidates[i]);
       }
+      if (applyLoadedGame(freshest, 'Freshest Remote Source')) return;
     }
 
     // 4. Try from local library
@@ -821,11 +825,30 @@ export default function App() {
             };
           }
 
-          // Spectators, monitors and watched devices accept freshest server/recorder state
+          // Spectators, monitors and watched devices: switch immediately if different matchId,
+          // otherwise accept only if incoming snapshot is strictly as fresh or fresher (never roll back!)
+          if (currentRole === 'spectator' || currentRole === 'monitor' || isWatchedMatch) {
+            if (validRemote.id?.toLowerCase() !== currentGame.id?.toLowerCase()) {
+              isRemoteSyncInProgressRef.current = true;
+              return validRemote;
+            }
+            const freshest = resolveFreshestMatch(currentGame, validRemote);
+            if (
+              freshest !== currentGame ||
+              hasFoulsDiff ||
+              validRemote.isClockRunning !== currentGame.isClockRunning ||
+              (remoteUpdated >= localUpdated && (hasScoreDiff || hasQuarterDiff || hasStatusDiff || hasClockDiff || remoteEventsCount !== localEventsCount))
+            ) {
+              if (freshest === currentGame && remoteUpdated > 0 && localUpdated > 0 && remoteUpdated < localUpdated) {
+                return currentGame;
+              }
+              isRemoteSyncInProgressRef.current = true;
+              return freshest === validRemote ? validRemote : { ...currentGame, ...validRemote };
+            }
+            return currentGame;
+          }
+
           if (
-            currentRole === 'spectator' ||
-            currentRole === 'monitor' ||
-            isWatchedMatch ||
             remoteEventsCount > localEventsCount ||
             hasScoreDiff ||
             hasQuarterDiff ||
@@ -932,9 +955,27 @@ export default function App() {
               };
             }
 
+            if (currentRole === 'spectator' || currentRole === 'monitor') {
+              if (matchInCloud.id?.toLowerCase() !== currentGame.id?.toLowerCase()) {
+                isRemoteSyncInProgressRef.current = true;
+                return matchInCloud;
+              }
+              const freshest = resolveFreshestMatch(currentGame, matchInCloud);
+              if (freshest !== currentGame) {
+                isRemoteSyncInProgressRef.current = true;
+                return freshest;
+              }
+              if (
+                remoteUpdated >= localUpdated &&
+                (hasScoreDiff || hasQuarterDiff || hasStatusDiff || hasClockDiff || hasFoulsDiff || remoteEventsCount !== localEventsCount)
+              ) {
+                isRemoteSyncInProgressRef.current = true;
+                return matchInCloud;
+              }
+              return currentGame;
+            }
+
             if (
-              currentRole === 'spectator' ||
-              currentRole === 'monitor' ||
               remoteEventsCount > localEventsCount ||
               hasScoreDiff ||
               hasQuarterDiff ||
@@ -1044,6 +1085,62 @@ export default function App() {
       unsubActiveMeta();
     };
   }, []);
+
+  // Dedicated single-document Firestore real-time subscription when in spectator/monitor mode
+  // Guarantees sub-second live updates across cross-origin domains (ais-dev <-> ais-pre)
+  const watchedSpectatorGameId = (deviceRole === 'spectator' || deviceRole === 'monitor')
+    ? (syncEngine.getWatchedMatchId() || game.id)
+    : null;
+
+  useEffect(() => {
+    if (!watchedSpectatorGameId || (deviceRole !== 'spectator' && deviceRole !== 'monitor')) {
+      return;
+    }
+
+    const unsubDoc = subscribeToMatch(watchedSpectatorGameId, cloudDoc => {
+      if (!cloudDoc) return;
+      const val = validateQRGameData(cloudDoc, 'SingleDoc Spectator Snapshot');
+      if (!val.isValid || !val.game) return;
+      const validCloud = val.game;
+
+      upsertLibraryMatchSyncOnly(validCloud);
+      setLibraryGames(getSavedGamesFromStorage());
+
+      setGame(currentGame => {
+        if (validCloud.id?.toLowerCase() !== currentGame.id?.toLowerCase()) {
+          isRemoteSyncInProgressRef.current = true;
+          return validCloud;
+        }
+        const freshest = resolveFreshestMatch(currentGame, validCloud);
+        if (freshest !== currentGame) {
+          isRemoteSyncInProgressRef.current = true;
+          return freshest;
+        }
+        const remoteUpdated = validCloud.updatedAt ? new Date(validCloud.updatedAt).getTime() : 0;
+        const localUpdated = currentGame.updatedAt ? new Date(currentGame.updatedAt).getTime() : 0;
+        const hasDiff =
+          validCloud.homeScore !== currentGame.homeScore ||
+          validCloud.awayScore !== currentGame.awayScore ||
+          validCloud.currentQuarter !== currentGame.currentQuarter ||
+          validCloud.status !== currentGame.status ||
+          validCloud.isClockRunning !== currentGame.isClockRunning ||
+          Math.abs((validCloud.currentSecondsRemaining ?? 0) - (currentGame.currentSecondsRemaining ?? 0)) > 0 ||
+          validCloud.homeQuarterFouls !== currentGame.homeQuarterFouls ||
+          validCloud.awayQuarterFouls !== currentGame.awayQuarterFouls ||
+          (validCloud.events?.length || 0) !== (currentGame.events?.length || 0);
+
+        if (hasDiff && remoteUpdated >= localUpdated) {
+          isRemoteSyncInProgressRef.current = true;
+          return validCloud;
+        }
+        return currentGame;
+      });
+    });
+
+    return () => {
+      unsubDoc();
+    };
+  }, [watchedSpectatorGameId, deviceRole]);
 
   const handleForceSyncCloud = async () => {
     setCloudSyncState(prev => ({ ...prev, status: 'syncing' }));
@@ -1253,7 +1350,7 @@ export default function App() {
       const pausedClockAndMinsSig = !game.isClockRunning
         ? `${game.currentSecondsRemaining}_${game.shotClockSeconds ?? 24}_${(game.players || []).reduce((s, p) => s + (p.minutesPlayedSeconds || 0), 0)}`
         : 'running';
-      const currentSignature = `${game.id}_${game.homeScore}_${game.awayScore}_${game.events?.length || 0}_${game.currentQuarter}_${game.homeQuarterFouls}_${game.awayQuarterFouls}_${game.homeTimeouts}_${game.awayTimeouts}_${game.status}_${game.isClockRunning}_${Boolean(game.settings?.courtMode)}_${game.homeTeamName}_${game.awayTeamName}_${courtSignature}_${lastEventId}_${lastEventDetail}_${awayPlayersSig}_${pausedClockAndMinsSig}`;
+      const currentSignature = `${game.id}_${game.homeScore}_${game.awayScore}_${game.events?.length || 0}_${game.currentQuarter}_${game.homeQuarterFouls}_${game.awayQuarterFouls}_${game.homeTimeouts}_${game.awayTimeouts}_${game.status}_${game.isClockRunning}_${Boolean(game.settings?.courtMode)}_${game.homeTeamName}_${game.awayTeamName}_${game.notes || ''}_${courtSignature}_${lastEventId}_${lastEventDetail}_${awayPlayersSig}_${pausedClockAndMinsSig}`;
       const hasStructuralChange = currentSignature !== lastStructuralSignatureRef.current;
 
       // 1. ALWAYS persist active match state synchronously to STORAGE_KEY + backup on every update
@@ -1291,6 +1388,8 @@ export default function App() {
         if (hasPersistableMatchData) {
           saveGameToLibrary(game);
           setLibraryGames(getSavedGamesFromStorage());
+        } else if (game.status === 'live' || game.isClockRunning || (game.awayTeamName && game.awayTeamName !== 'Equipo Rival')) {
+          syncEngine.saveAndSyncMatch(game, { immediate: true });
         }
       } else if (isPeriodicClockBroadcastDue) {
         lastClockCloudBroadcastRef.current = now;
@@ -2689,7 +2788,7 @@ export default function App() {
           if (game.id) {
             await syncEngine.checkWatchedMatchUpdate(game.id);
           }
-          await syncEngine.syncAll({ force: true }).catch(console.error);
+          await syncEngine.syncAll({ force: false }).catch(console.error);
         }}
       />
     );
@@ -3827,7 +3926,11 @@ export default function App() {
       )}
 
       {showShareModal && (
-        <ShareExportModal game={game} onClose={() => setShowShareModal(false)} />
+        <ShareExportModal
+          game={game}
+          onClose={() => setShowShareModal(false)}
+          onUpdateCoachNotes={notes => handleUpdateGame(prev => ({ ...prev, notes }))}
+        />
       )}
 
       {showRosterModal && (
@@ -3975,6 +4078,7 @@ export default function App() {
         <OfficialMatchSheetModal
           game={game}
           onClose={() => setShowOfficialSheet(false)}
+          onUpdateCoachNotes={notes => handleUpdateGame(prev => ({ ...prev, notes }))}
         />
       )}
 

@@ -1,38 +1,55 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Game, PlayerBoxScore } from '../types';
 import { calculatePlayerStats, calculateTeamStats, formatMinutesPlayed } from '../utils/statsCalculator';
 import { parsePlayerMinutesPlayedSeconds } from '../utils/libraryUtils';
-import { downloadActaPdf, shareActaPdf } from '../utils/actaPdfGenerator';
+import { buildPeriodSummaries, downloadActaPdf, shareActaPdf } from '../utils/actaPdfGenerator';
 import { playSound, triggerHaptic } from '../utils/soundHaptics';
-import { PlayerShotMap } from './PlayerShotMap';
+import { PlayerShotMap, getShotCoordinates } from './PlayerShotMap';
 import {
   FileText,
   Printer,
   X,
-  Award,
-  Calendar,
   Clock,
-  Shield,
-  CheckCircle,
   Download,
   Share2,
   Check,
   MessageCircle,
+  ClipboardList,
+  PenLine,
 } from 'lucide-react';
 
 interface OfficialMatchSheetModalProps {
   game: Game;
   onClose: () => void;
+  onUpdateCoachNotes?: (notes: string) => void;
 }
 
 export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = ({
   game,
   onClose,
+  onUpdateCoachNotes,
 }) => {
   const printRef = useRef<HTMLDivElement>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [showMinutes, setShowMinutes] = useState<boolean>(false);
+  const [includeCoachReport, setIncludeCoachReport] = useState<boolean>(true);
+  const [coachNotes, setCoachNotes] = useState<string>(game.notes || '');
+  const [notesSavedToast, setNotesSavedToast] = useState<boolean>(false);
+
+  useEffect(() => {
+    setCoachNotes(game.notes || '');
+  }, [game.id]);
+
+  const handleCoachNotesChange = (value: string) => {
+    const trimmedMax = value.slice(0, 2000);
+    setCoachNotes(trimmedMax);
+    onUpdateCoachNotes?.(trimmedMax);
+    setNotesSavedToast(true);
+    setTimeout(() => setNotesSavedToast(false), 1800);
+  };
+
+  const periodSummaries = useMemo(() => buildPeriodSummaries(game), [game]);
 
   const playerStatsList: PlayerBoxScore[] = game.players.map(p =>
     calculatePlayerStats(p, game.events)
@@ -78,7 +95,11 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
   const handleDownloadPdf = () => {
     try {
       setIsExporting(true);
-      downloadActaPdf(game, { showMinutes: false });
+      downloadActaPdf(game, {
+        showMinutes: false,
+        includeCoachNotesAndPeriodCharts: includeCoachReport,
+        coachNotes,
+      });
       playSound('score', game.settings.soundEnabled);
       triggerHaptic('medium', game.settings.vibrationEnabled);
       setToastMessage('¡Acta en PDF descargada con éxito!');
@@ -95,7 +116,11 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
   const handleDownloadPdfWithMinutes = () => {
     try {
       setIsExporting(true);
-      downloadActaPdf(game, { showMinutes: true });
+      downloadActaPdf(game, {
+        showMinutes: true,
+        includeCoachNotesAndPeriodCharts: includeCoachReport,
+        coachNotes,
+      });
       playSound('score', game.settings.soundEnabled);
       triggerHaptic('medium', game.settings.vibrationEnabled);
       setToastMessage('¡Acta con minutos jugados descargada!');
@@ -109,12 +134,38 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
     }
   };
 
+  const handleDownloadCoachReportPdf = () => {
+    try {
+      setIsExporting(true);
+      setIncludeCoachReport(true);
+      downloadActaPdf(game, {
+        showMinutes,
+        includeCoachNotesAndPeriodCharts: true,
+        coachNotes,
+      });
+      playSound('score', game.settings.soundEnabled);
+      triggerHaptic('medium', game.settings.vibrationEnabled);
+      setToastMessage('¡Reporte PDF con Notas y Tiros por Periodo generado!');
+      setTimeout(() => setToastMessage(null), 3200);
+    } catch (err) {
+      console.error('Error downloading coach report PDF:', err);
+      setToastMessage('Error al generar el reporte PDF. Inténtalo de nuevo.');
+      setTimeout(() => setToastMessage(null), 3000);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleSharePdf = async () => {
     try {
       setIsExporting(true);
       playSound('click', game.settings.soundEnabled);
       triggerHaptic('light', game.settings.vibrationEnabled);
-      const res = await shareActaPdf(game, { showMinutes: false });
+      const res = await shareActaPdf(game, {
+        showMinutes: false,
+        includeCoachNotesAndPeriodCharts: includeCoachReport,
+        coachNotes,
+      });
       if (res.method === 'download_fallback') {
         setToastMessage('PDF descargado para adjuntar en tu app favorita.');
       } else {
@@ -134,7 +185,11 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
       setIsExporting(true);
       playSound('click', game.settings.soundEnabled);
       triggerHaptic('light', game.settings.vibrationEnabled);
-      const res = await shareActaPdf(game, { showMinutes: true });
+      const res = await shareActaPdf(game, {
+        showMinutes: true,
+        includeCoachNotesAndPeriodCharts: includeCoachReport,
+        coachNotes,
+      });
       if (res.method === 'download_fallback') {
         setToastMessage('PDF con minutos descargado.');
       } else {
@@ -208,15 +263,42 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
               <span>Minutos: {showMinutes ? 'ACTIVO' : 'NO'}</span>
             </button>
 
+            {/* Toggle Coach Notes & Period Shot Charts */}
+            <button
+              type="button"
+              onClick={() => setIncludeCoachReport(!includeCoachReport)}
+              className={`px-2.5 py-2 rounded-xl text-xs font-mono font-bold border transition flex items-center gap-1.5 active:scale-95 ${
+                includeCoachReport
+                  ? 'bg-indigo-500/25 border-indigo-400 text-indigo-200 shadow-sm shadow-indigo-500/20'
+                  : 'bg-neutral-800 border-neutral-700 text-neutral-300 hover:text-white'
+              }`}
+              title="Incluir Notas del entrenador y Gráficos de tiro por cada periodo en vista previa, envío y PDF"
+            >
+              <ClipboardList className="w-3.5 h-3.5 text-indigo-300" />
+              <span>Notas + Periodos: {includeCoachReport ? 'SÍ' : 'NO'}</span>
+            </button>
+
             {/* Print Official Acta WITH MINUTES */}
             <button
               type="button"
               onClick={handlePrintWithMinutes}
-              className="px-3.5 py-2 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 active:from-amber-700 active:to-orange-700 text-white rounded-xl text-xs font-black font-mono shadow-md flex items-center gap-1.5 transition active:scale-95 border border-amber-400"
+              className="px-3 py-2 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 active:from-amber-700 active:to-orange-700 text-white rounded-xl text-xs font-black font-mono shadow-md flex items-center gap-1.5 transition active:scale-95 border border-amber-400"
               title="Imprimir Acta Oficial reflejando los minutos jugados de cada jugador"
             >
               <Printer className="w-4 h-4 text-amber-200" />
               <span>IMPRIMIR ACTA CON MINUTOS</span>
+            </button>
+
+            {/* Dedicated Coach Report PDF (Acta + Notas + Tiros por Periodo) */}
+            <button
+              type="button"
+              onClick={handleDownloadCoachReportPdf}
+              disabled={isExporting}
+              className="px-3 py-2 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 active:from-indigo-700 active:to-violet-700 text-white rounded-xl text-xs font-black font-mono shadow-md flex items-center gap-1.5 transition active:scale-95 border border-indigo-400"
+              title="Generar reporte PDF completo del acta oficial con Notas del entrenador y gráficos de tiro resumidos por cada periodo"
+            >
+              <ClipboardList className="w-3.5 h-3.5 text-indigo-200" />
+              <span>PDF REPORTE ENTRENADOR</span>
             </button>
 
             {/* Primary: Download PDF */}
@@ -273,6 +355,33 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
               <X className="w-5 h-5" />
             </button>
           </div>
+        </div>
+
+        {/* Coach Notes Interactive Editor (non-print bar) */}
+        <div className="bg-neutral-950/75 border border-indigo-500/35 rounded-xl p-2.5 sm:p-3 space-y-1.5 shrink-0 print:hidden">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="official-sheet-coach-notes"
+              className="text-xs font-bold font-mono uppercase tracking-wider text-indigo-200 flex items-center gap-1.5"
+            >
+              <PenLine className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Notas del Entrenador (se incluyen en el reporte PDF)</span>
+            </label>
+            <div className="flex items-center gap-2 text-[10px] font-mono">
+              {notesSavedToast && (
+                <span className="text-emerald-400 font-bold">✓ Guardado en partido</span>
+              )}
+              <span className="text-neutral-400">{coachNotes.length}/2000</span>
+            </div>
+          </div>
+          <textarea
+            id="official-sheet-coach-notes"
+            value={coachNotes}
+            onChange={e => handleCoachNotesChange(e.target.value)}
+            rows={2}
+            placeholder="Escribe observaciones tácticas, valoración defensiva, ajustes de rotaciones o conclusiones post-partido para el reporte PDF..."
+            className="w-full rounded-lg bg-neutral-900 border border-neutral-700 focus:border-indigo-400 focus:outline-none px-3 py-2 text-xs text-white placeholder:text-neutral-500 resize-y min-h-[54px] max-h-[140px]"
+          />
         </div>
 
         {/* Printable Paper Canvas */}
@@ -564,6 +673,159 @@ export const OfficialMatchSheetModal: React.FC<OfficialMatchSheetModalProps> = (
                 />
               </div>
             </div>
+
+            {/* 8. COACH NOTES & PERIOD-BY-PERIOD SHOT SUMMARY REPORT */}
+            {includeCoachReport && (
+              <div className="pt-6 border-t-2 border-black space-y-4 print:break-before-page">
+                {/* Coach Notes */}
+                <div className="space-y-1.5">
+                  <div className="bg-neutral-900 text-white px-3 py-1.5 rounded-t font-mono text-[10px] font-black uppercase tracking-wider flex items-center justify-between">
+                    <span>Notas del Entrenador</span>
+                    <span className="text-neutral-300 font-normal">
+                      {game.homeTeamName} vs {game.awayTeamName}
+                    </span>
+                  </div>
+                  <div className="border border-neutral-400 rounded-b p-3 bg-neutral-50 text-xs text-neutral-900 whitespace-pre-wrap min-h-[58px]">
+                    {coachNotes.trim() ? (
+                      coachNotes.trim()
+                    ) : (
+                      <div className="text-neutral-400 italic space-y-2">
+                        <p>Sin observaciones escritas. Espacio reservado para notas del entrenador:</p>
+                        <div className="border-b border-neutral-300 pt-2" />
+                        <div className="border-b border-neutral-300 pt-2" />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Per-period Shot Charts & Shooting Breakdown */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between border-b-2 border-black pb-1.5">
+                    <div>
+                      <div className="text-[10px] font-black uppercase tracking-wider text-neutral-600 font-mono">
+                        DESGLOSE POR CUARTOS • EFECTIVIDAD Y MAPA EN PISTA
+                      </div>
+                      <h3 className="text-sm sm:text-base font-black uppercase tracking-tight text-neutral-900">
+                        GRÁFICOS DE TIRO RESUMIDOS POR CADA PERIODO
+                      </h3>
+                    </div>
+                    <div className="text-[9px] font-mono text-neutral-600 text-right">
+                      <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 mr-1" />Metido
+                      <span className="mx-1.5">•</span>
+                      <span className="text-red-600 font-black mr-1">×</span>Fallado
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {periodSummaries.map(p => (
+                      <div
+                        key={p.quarter}
+                        className="border border-neutral-300 rounded-lg overflow-hidden bg-white shadow-sm"
+                      >
+                        <div className="bg-neutral-800 text-white px-2.5 py-1.5 flex items-center justify-between font-mono text-[10px] font-bold">
+                          <span>{p.title}</span>
+                          <span className="text-amber-300">
+                            Parcial: {p.homePoints} - {p.awayPoints}
+                          </span>
+                        </div>
+                        <div className="p-2.5 grid grid-cols-12 gap-2.5 items-center">
+                          {/* Mini FIBA Half-Court SVG */}
+                          <div className="col-span-5">
+                            <svg
+                              viewBox="0 0 100 93.3"
+                              className="w-full h-auto rounded border border-amber-700/40 bg-[#eedec2]"
+                            >
+                              <rect x="33.7" y="2" width="32.6" height="38.6" fill="#dcc29e" stroke="#967858" strokeWidth="0.6" />
+                              <circle cx="50" cy="40.6" r="12" fill="none" stroke="#82664a" strokeWidth="0.6" />
+                              <line x1="8" y1="2" x2="8" y2="28" stroke="#ea580c" strokeWidth="0.8" />
+                              <line x1="92" y1="2" x2="92" y2="28" stroke="#ea580c" strokeWidth="0.8" />
+                              <path
+                                d="M 8 28 A 43.5 43.5 0 0 0 92 28"
+                                fill="none"
+                                stroke="#ea580c"
+                                strokeWidth="0.8"
+                              />
+                              <line x1="40" y1="8" x2="60" y2="8" stroke="#1e293b" strokeWidth="1.2" />
+                              <circle cx="50" cy="11" r="2.6" fill="none" stroke="#ea580c" strokeWidth="0.9" />
+                              {p.shots.map((shot, sIdx) => {
+                                const c = getShotCoordinates(shot, sIdx);
+                                const isMade = ['2PM', '3PM'].includes(shot.actionType);
+                                if (isMade) {
+                                  return (
+                                    <g key={shot.id || sIdx}>
+                                      <circle cx={c.x} cy={c.y} r="3" fill="#10b981" stroke="#064e3b" strokeWidth="0.6" />
+                                      {shot.playerNumber !== undefined && (
+                                        <text
+                                          x={c.x}
+                                          y={c.y + 1.1}
+                                          textAnchor="middle"
+                                          fontSize="3.4"
+                                          fontWeight="bold"
+                                          fill="#ffffff"
+                                        >
+                                          {shot.playerNumber}
+                                        </text>
+                                      )}
+                                    </g>
+                                  );
+                                }
+                                return (
+                                  <g key={shot.id || sIdx} stroke="#dc2626" strokeWidth="1.1">
+                                    <line x1={c.x - 2.2} y1={c.y - 2.2} x2={c.x + 2.2} y2={c.y + 2.2} />
+                                    <line x1={c.x - 2.2} y1={c.y + 2.2} x2={c.x + 2.2} y2={c.y - 2.2} />
+                                  </g>
+                                );
+                              })}
+                              {p.shots.length === 0 && (
+                                <text
+                                  x="50"
+                                  y="58"
+                                  textAnchor="middle"
+                                  fontSize="6"
+                                  fill="#786955"
+                                >
+                                  Sin tiros
+                                </text>
+                              )}
+                            </svg>
+                          </div>
+
+                          {/* Period Shooting Bars */}
+                          <div className="col-span-7 space-y-1.5 font-mono text-[9px]">
+                            <div className="bg-blue-50 border border-blue-200 rounded px-2 py-1 flex items-center justify-between">
+                              <span className="font-bold text-blue-800">TC: {p.fgMade}/{p.fgAtt} ({p.fgPct}%)</span>
+                              <span className="font-black text-orange-600">{p.homePoints} PTS</span>
+                            </div>
+                            {[
+                              { label: 'T2', val: `${p.twoMade}/${p.twoAtt}`, pct: p.twoPct, bar: 'bg-blue-600', track: 'bg-blue-100', txt: 'text-blue-700' },
+                              { label: 'T3', val: `${p.threeMade}/${p.threeAtt}`, pct: p.threePct, bar: 'bg-emerald-600', track: 'bg-emerald-100', txt: 'text-emerald-700' },
+                              { label: 'TL', val: `${p.ftMade}/${p.ftAtt}`, pct: p.ftPct, bar: 'bg-amber-500', track: 'bg-amber-100', txt: 'text-amber-700' },
+                            ].map(row => (
+                              <div key={row.label} className="space-y-0.5">
+                                <div className="flex items-center justify-between font-bold">
+                                  <span className="text-neutral-700">{row.label}</span>
+                                  <span className={row.txt}>{row.val} ({row.pct}%)</span>
+                                </div>
+                                <div className={`w-full h-1.5 rounded-full overflow-hidden ${row.track}`}>
+                                  <div
+                                    className={`h-full rounded-full ${row.bar}`}
+                                    style={{ width: `${Math.min(100, Math.max(0, row.pct))}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                            <div className="pt-0.5 border-t border-neutral-200 flex items-center justify-between text-[8.5px] text-neutral-600 font-bold">
+                              <span>Pintura: {p.paintMade}/{p.paintAtt}</span>
+                              <span>Mapa: {p.shots.length} tiros</span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Footer watermark */}
             <div className="text-[9px] text-neutral-400 font-mono text-center pt-2">

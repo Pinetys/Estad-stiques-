@@ -240,6 +240,33 @@ export function subscribeToTeams(onUpdate: (teams: TeamProfile[]) => void): Unsu
   }
 }
 
+const ALLOWED_FIRESTORE_MATCH_KEYS = new Set([
+  'id', 'teamId', 'category', 'title', 'date', 'location',
+  'season', 'notes', 'createdAt', 'deletedAt', 'updatedAt',
+  'homeTeamName', 'awayTeamName', 'homeTeamLogo', 'awayTeamLogo',
+  'homeTeamColor', 'awayTeamColor', 'homeScore', 'awayScore',
+  'currentQuarter', 'currentSecondsRemaining', 'isClockRunning',
+  'homeTimeouts', 'awayTimeouts', 'homeQuarterFouls', 'awayQuarterFouls',
+  'shotClockSeconds', 'isShotClockRunning', 'status',
+  'settings', 'players', 'awayPlayers', 'events', 'quarterScores',
+]);
+
+function sanitizeMatchForFirestore(game: Game, overrideUpdatedAt?: string): any {
+  const raw = cleanForFirestore({
+    ...game,
+    homeTeamName: (game.homeTeamName && String(game.homeTeamName).trim()) || 'Local',
+    awayTeamName: (game.awayTeamName && String(game.awayTeamName).trim()) || 'Visitante',
+    updatedAt: overrideUpdatedAt || game.updatedAt || new Date().toISOString(),
+  });
+  const result: Record<string, any> = {};
+  for (const key of Object.keys(raw)) {
+    if (ALLOWED_FIRESTORE_MATCH_KEYS.has(key) && raw[key] !== undefined) {
+      result[key] = raw[key];
+    }
+  }
+  return result;
+}
+
 /**
  * Cloud Firestore Match operations
  */
@@ -247,10 +274,7 @@ export async function syncMatchToCloud(game: Game, skipActivePointer: boolean = 
   if (!isFirebaseConfigured || isFirestoreQuotaExceeded || !game || !game.id) return false;
   try {
     const docRef = doc(db, 'matches', game.id);
-    const sanitized = cleanForFirestore({
-      ...game,
-      updatedAt: game.updatedAt || new Date().toISOString(),
-    });
+    const sanitized = sanitizeMatchForFirestore(game);
     await withTimeout(setDoc(docRef, sanitized, { merge: true }), 3500, `syncMatchToCloud-${game.id}`);
 
     // Update active match pointer asynchronously in background so it never blocks or fails match save
@@ -259,7 +283,8 @@ export async function syncMatchToCloud(game: Game, skipActivePointer: boolean = 
       game.status === 'live' &&
       ((game.events && game.events.length > 0) ||
        (game.homeScore || 0) > 0 ||
-       (game.awayScore || 0) > 0)
+       (game.awayScore || 0) > 0 ||
+       game.isClockRunning)
     ) {
       updateActiveMatchMetadata(game).catch(() => {});
     }
@@ -398,10 +423,7 @@ export async function syncBulkToCloud(
         chunk.forEach(match => {
           if (match && match.id) {
             const docRef = doc(db, 'matches', match.id);
-            matchBatch.set(docRef, cleanForFirestore({
-              ...match,
-              updatedAt: new Date().toISOString(),
-            }), { merge: true });
+            matchBatch.set(docRef, sanitizeMatchForFirestore(match, match.updatedAt || new Date().toISOString()), { merge: true });
             uploadedMatches++;
           }
         });
@@ -451,6 +473,38 @@ export function subscribeToMatches(onUpdate: (matches: Game[]) => void): Unsubsc
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'matches');
+    return () => {};
+  }
+}
+
+/**
+ * Subscribe to a single Match document in real time (ideal for QR spectator / follower devices)
+ */
+export function subscribeToMatch(matchId: string, onUpdate: (match: Game | null) => void): Unsubscribe {
+  if (!isFirebaseConfigured || !matchId) {
+    return () => {};
+  }
+  try {
+    const cleanId = matchId.trim();
+    const docRef = doc(db, 'matches', cleanId);
+    return onSnapshot(
+      docRef,
+      docSnap => {
+        if (docSnap.exists()) {
+          const data = docSnap.data() as Game;
+          if (data && data.id) {
+            onUpdate(data);
+            return;
+          }
+        }
+        onUpdate(null);
+      },
+      error => {
+        handleFirestoreError(error, OperationType.GET, `matches/${cleanId}`);
+      }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `matches/${matchId}`);
     return () => {};
   }
 }

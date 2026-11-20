@@ -784,6 +784,7 @@ export function validateAndNormalizeGame(raw: any): Game | null {
     date,
     category,
     teamId,
+    notes: typeof raw.notes === 'string' ? raw.notes.slice(0, 2000) : undefined,
     homeTeamName: homeName,
     awayTeamName: awayName,
     homeTeamLogo: raw.homeTeamLogo || '🏀',
@@ -1599,7 +1600,9 @@ export function resolveGameTeamAssignment(game: Game): Game {
 }
 
 export function resolveFreshestMatch(primary: Game, secondary?: Game | null): Game {
-  if (!secondary || secondary.id !== primary.id) return primary;
+  if (!secondary || !secondary.id || !primary.id || secondary.id.toLowerCase() !== primary.id.toLowerCase()) {
+    return primary;
+  }
 
   const pUpdated = primary.updatedAt ? new Date(primary.updatedAt).getTime() : 0;
   const sUpdated = secondary.updatedAt ? new Date(secondary.updatedAt).getTime() : 0;
@@ -1960,9 +1963,9 @@ export function mergeCloudMatches(cloudMatches: Game[]): Game[] {
       const cloudUpdated = m.updatedAt ? new Date(m.updatedAt).getTime() : 0;
       const localUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
 
-      // On spectator / monitor devices, always accept the cloud/server state as authoritative
-      if (isSpectatorDevice && cloudEvents > 0) {
-        mergedMap.set(m.id, m);
+      // On spectator / monitor devices, always pick the strictly freshest cloud/server state
+      if (isSpectatorDevice) {
+        mergedMap.set(m.id, resolveFreshestMatch(existing, m));
       } else if (localEvents > cloudEvents) {
         // ABSOLUTE ANTI-REGRESSION: Never discard a local match with more recorded plays/quarters!
         mergedMap.set(m.id, existing);

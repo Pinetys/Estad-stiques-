@@ -5,7 +5,9 @@ import {
   mergeCloudMatches,
   isDemoGame,
   addDeletedTombstone,
+  resolveFreshestMatch,
 } from '../utils/libraryUtils';
+import { getDeviceRole } from '../utils/deviceRole';
 import {
   getRegisteredTeams,
   saveRegisteredTeams,
@@ -362,53 +364,53 @@ class AutoSyncManager {
     const targetId = matchId ? matchId.trim() : this.watchedMatchId;
     if (!targetId) return null;
 
-    let candidateServer: Game | null = null;
-    let candidateCloud: Game | null = null;
-
-    // 1. Fetch from server endpoint
-    try {
-      const res = await fetch(`/api/sync/match/${encodeURIComponent(targetId)}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.game) {
-          const val = validateQRGameData(data.game, 'Watched Match Poll (Server)');
-          if (val.isValid && val.game) {
-            candidateServer = val.game;
+    const fetchServerCandidate = async (): Promise<Game | null> => {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(`/api/sync/match/${encodeURIComponent(targetId)}`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        });
+        clearTimeout(timeoutId);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.game) {
+            const val = validateQRGameData(data.game, 'Watched Match Poll (Server)');
+            if (val.isValid && val.game) return val.game;
           }
         }
+      } catch {
+        // Server network or offline
       }
-    } catch {
-      // Server network or offline
-    }
+      return null;
+    };
 
-    // 2. Dual redundancy: also query Cloud Firestore directly if configured
-    if (isFirebaseConfigured && !this.firestoreQuotaExceeded) {
+    const fetchCloudCandidate = async (): Promise<Game | null> => {
+      if (!isFirebaseConfigured || this.firestoreQuotaExceeded) return null;
       try {
         const cloudGame = await fetchMatchFromCloud(targetId);
         if (cloudGame) {
           const val = validateQRGameData(cloudGame, 'Watched Match Poll (Cloud)');
-          if (val.isValid && val.game) {
-            candidateCloud = val.game;
-          }
+          if (val.isValid && val.game) return val.game;
         }
       } catch {
         // Cloud offline or timeout
       }
-    }
+      return null;
+    };
 
-    // 3. Select freshest candidate
-    let bestGame: Game | null = candidateServer;
-    if (!bestGame && candidateCloud) {
-      bestGame = candidateCloud;
-    } else if (bestGame && candidateCloud) {
-      const serverEvents = bestGame.events?.length || 0;
-      const cloudEvents = candidateCloud.events?.length || 0;
-      const serverTime = bestGame.updatedAt ? new Date(bestGame.updatedAt).getTime() : 0;
-      const cloudTime = candidateCloud.updatedAt ? new Date(candidateCloud.updatedAt).getTime() : 0;
+    // Fetch Server & Cloud Firestore in parallel and pick strictly freshest state
+    const [candidateServer, candidateCloud] = await Promise.all([
+      fetchServerCandidate(),
+      fetchCloudCandidate(),
+    ]);
 
-      if (cloudEvents > serverEvents || cloudTime > serverTime) {
-        bestGame = candidateCloud;
-      }
+    let bestGame: Game | null = null;
+    if (candidateServer && candidateCloud) {
+      bestGame = resolveFreshestMatch(candidateServer, candidateCloud);
+    } else {
+      bestGame = candidateServer || candidateCloud;
     }
 
     if (bestGame) {
@@ -482,8 +484,13 @@ class AutoSyncManager {
     }, 10000);
 
     try {
-      // 1. Flush any pending offline queue items
-      await this.flushOfflineQueue();
+      const currentRole = getDeviceRole();
+      const isObserverDevice = currentRole === 'spectator' || currentRole === 'monitor';
+
+      // 1. Flush any pending offline queue items (recorder devices only)
+      if (!isObserverDevice) {
+        await this.flushOfflineQueue();
+      }
 
       // 2. Fetch server database state (with 8s timeout)
       let serverMatches: Game[] = [];
@@ -549,8 +556,9 @@ class AutoSyncManager {
         localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(mergedMatches));
       } catch {}
 
-      // Push missing or richer local matches/teams to server on forced sync so unsynced local plays before a refresh are restored to server
-      if (options.force) {
+      // Push missing or richer local matches/teams to server on forced sync (recorder devices only!)
+      const isObserver = getDeviceRole() === 'spectator' || getDeviceRole() === 'monitor';
+      if (options.force && !isObserver) {
         const currentLocalMatches = getSavedGamesFromStorage();
         const currentLocalTeams = getRegisteredTeams();
         const serverMatchMap = new Map(serverMatches.map(s => [s.id, s]));
@@ -701,6 +709,62 @@ class AutoSyncManager {
       if (this.debounceTimer) clearTimeout(this.debounceTimer);
       this.debounceTimer = setTimeout(executePush, 300);
     }
+  }
+
+  /**
+   * Immediately push a match to both Server and Firestore and await completion (used by QR modal)
+   */
+  public async saveAndSyncMatchNow(game: Game): Promise<{ serverOk: boolean; cloudOk: boolean }> {
+    if (!game || !game.id || isDemoGame(game)) {
+      return { serverOk: false, cloudOk: false };
+    }
+    const stampedGame: Game = {
+      ...game,
+      updatedAt: game.updatedAt || new Date().toISOString(),
+    };
+
+    // Persist locally first
+    const library = getSavedGamesFromStorage();
+    const idx = library.findIndex(g => g.id === stampedGame.id);
+    const updated = idx >= 0
+      ? library.map((g, i) => (i === idx ? stampedGame : g))
+      : [stampedGame, ...library];
+    saveGamesToStorage(updated);
+
+    const pushCloud = async (): Promise<boolean> => {
+      if (!isFirebaseConfigured || this.firestoreQuotaExceeded) return false;
+      try {
+        return await syncMatchToCloud(stampedGame);
+      } catch (err: any) {
+        if (err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota exceeded')) {
+          this.firestoreQuotaExceeded = true;
+        }
+        return false;
+      }
+    };
+
+    const pushServer = async (): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/sync/match', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ match: stampedGame }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    };
+
+    const [cloudOk, serverOk] = await Promise.all([pushCloud(), pushServer()]);
+    if (serverOk || cloudOk) {
+      this.notifyStatus({
+        status: 'connected',
+        lastSyncTime: new Date(),
+        pendingOfflineCount: getOfflineQueue().length,
+      });
+    }
+    return { serverOk, cloudOk };
   }
 
   /**
@@ -871,11 +935,11 @@ class AutoSyncManager {
   }
 
   /**
-   * Fetch match using 6-digit PIN code
+   * Fetch match using 6-digit PIN code (cross-checked with Firestore if fresher)
    */
   public async fetchGameByTransferCode(code: string): Promise<Game> {
     const cleanCode = code.trim().toUpperCase();
-    const res = await fetch(`/api/sync/get-transfer-code/${encodeURIComponent(cleanCode)}`);
+    const res = await fetch(`/api/sync/get-transfer-code/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Código no encontrado o caducado');
@@ -885,29 +949,45 @@ class AutoSyncManager {
     if (!validation.isValid || !validation.game) {
       throw new Error(`Datos de partido incompletos o corruptos: ${validation.errors.join('; ')}`);
     }
-    return validation.game;
+
+    let best = validation.game;
+    if (isFirebaseConfigured && !this.firestoreQuotaExceeded && best.id) {
+      try {
+        const cloudGame = await fetchMatchFromCloud(best.id);
+        if (cloudGame) {
+          const cloudVal = validateQRGameData(cloudGame, `PIN Cloud Cross-Check: ${cleanCode}`);
+          if (cloudVal.isValid && cloudVal.game) {
+            best = resolveFreshestMatch(best, cloudVal.game);
+          }
+        }
+      } catch {}
+    }
+
+    return best;
   }
 
   /**
-   * Fetch match directly by match ID from server or Firestore
+   * Fetch match directly by match ID from server and Firestore in parallel (picks freshest)
    */
   public async fetchGameById(matchId: string): Promise<Game> {
     const cleanId = matchId.trim();
 
-    // 1. Try server endpoint /api/sync/match/:id
-    try {
-      const res = await fetch(`/api/sync/match/${encodeURIComponent(cleanId)}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.game) {
-          const validation = validateQRGameData(data.game, `FetchById Server: ${cleanId}`);
-          if (validation.isValid && validation.game) return validation.game;
+    const fetchServerById = async (): Promise<Game | null> => {
+      try {
+        const res = await fetch(`/api/sync/match/${encodeURIComponent(cleanId)}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.game) {
+            const validation = validateQRGameData(data.game, `FetchById Server: ${cleanId}`);
+            if (validation.isValid && validation.game) return validation.game;
+          }
         }
-      }
-    } catch {}
+      } catch {}
+      return null;
+    };
 
-    // 2. Try Cloud Firestore directly if configured
-    if (isFirebaseConfigured && !this.firestoreQuotaExceeded) {
+    const fetchCloudById = async (): Promise<Game | null> => {
+      if (!isFirebaseConfigured || this.firestoreQuotaExceeded) return null;
       try {
         const cloudGame = await fetchMatchFromCloud(cleanId);
         if (cloudGame) {
@@ -915,11 +995,19 @@ class AutoSyncManager {
           if (validation.isValid && validation.game) return validation.game;
         }
       } catch {}
+      return null;
+    };
+
+    const [serverGame, cloudGame] = await Promise.all([fetchServerById(), fetchCloudById()]);
+    if (serverGame && cloudGame) {
+      return resolveFreshestMatch(serverGame, cloudGame);
     }
+    if (serverGame) return serverGame;
+    if (cloudGame) return cloudGame;
 
     // 3. Try transfer code endpoint (exact match by code or match ID)
     try {
-      const res = await fetch(`/api/sync/get-transfer-code/${encodeURIComponent(cleanId)}`);
+      const res = await fetch(`/api/sync/get-transfer-code/${encodeURIComponent(cleanId)}`, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data.game) {

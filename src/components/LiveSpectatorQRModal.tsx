@@ -40,6 +40,8 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [syncBadge, setSyncBadge] = useState<{ cloudOk: boolean; serverOk: boolean; time: string } | null>(null);
+  const [isSyncingNow, setIsSyncingNow] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -47,45 +49,98 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
     }
   }, [isOpen, game.id]);
 
+  // Keep server & cloud synced if match state advances while the QR modal remains open
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await syncEngine.saveAndSyncMatchNow(game);
+        if (!cancelled && (res.cloudOk || res.serverOk)) {
+          setSyncBadge({
+            ...res,
+            time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          });
+        }
+      } catch {}
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    isOpen,
+    game.id,
+    game.homeScore,
+    game.awayScore,
+    game.currentQuarter,
+    game.status,
+    game.isClockRunning,
+    game.events?.length,
+  ]);
+
   const generateQRAndLink = async () => {
     setIsGenerating(true);
     setErrorMsg(null);
 
     try {
-      // 1. Generate or retrieve 6-character match transfer code
+      // 1. Immediately push current match state to BOTH Server and Cloud Firestore before/while generating QR
+      const syncPromise = syncEngine.saveAndSyncMatchNow(game);
+
+      // 2. Generate or retrieve 6-character match transfer code
       let code = '';
       try {
         code = await syncEngine.generateTransferCode(game);
       } catch {
-        // Fallback local code if offline or server temporary error
+        // Fallback local code if offline or server temporary error (match ID in URL remains authoritative)
         const idSuffix = game.id.replace(/[^a-zA-Z0-9]/g, '').slice(-3).toUpperCase();
         const rand = Math.floor(100 + Math.random() * 900);
         code = `BSK-${idSuffix || rand}`;
       }
       setPinCode(code);
 
-      // Ensure current match data is immediately pushed to local server and cloud
-      syncEngine.saveAndSyncMatch(game, { immediate: true });
-
-      // 2. Generate direct follower spectator URL preserving full base path (GitHub Pages, subpaths, etc.)
+      // 3. Generate direct follower spectator URL preserving full base path (GitHub Pages, subpaths, etc.)
       const fullUrl = buildSpectatorUrl(code, game.id);
       setSpectatorUrl(fullUrl);
 
-      // 3. Render High-Resolution QR code
-      const qrImage = await QRCode.toDataURL(fullUrl, {
-        width: 320,
-        margin: 2,
-        color: {
-          dark: '#0B1C3D',
-          light: '#FFFFFF',
-        },
-      });
+      // 4. Render High-Resolution QR code and await cloud/server sync completion
+      const [qrImage, syncResult] = await Promise.all([
+        QRCode.toDataURL(fullUrl, {
+          width: 320,
+          margin: 2,
+          color: {
+            dark: '#0B1C3D',
+            light: '#FFFFFF',
+          },
+        }),
+        syncPromise,
+      ]);
       setQrDataUrl(qrImage);
+      setSyncBadge({
+        ...syncResult,
+        time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      });
     } catch (err: any) {
       console.error('[LiveSpectatorQRModal] Error generating QR:', err);
       setErrorMsg('No se pudo generar el código QR. Inténtalo de nuevo.');
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleManualSyncNow = async () => {
+    setIsSyncingNow(true);
+    playSound('click', game.settings.soundEnabled);
+    triggerHaptic('light', game.settings.vibrationEnabled);
+    try {
+      const res = await syncEngine.saveAndSyncMatchNow(game);
+      await syncEngine.generateTransferCode(game).then(c => setPinCode(c)).catch(() => {});
+      setSyncBadge({
+        ...res,
+        time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      });
+    } finally {
+      setIsSyncingNow(false);
     }
   };
 
@@ -308,19 +363,36 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-4 py-2.5 bg-[#071328] border-t border-[#203a70] flex items-center justify-between shrink-0">
+        <div className="px-4 py-2.5 bg-[#071328] border-t border-[#203a70] flex items-center justify-between gap-2 shrink-0 flex-wrap">
           <div className="flex items-center gap-2 text-[10px] font-mono text-emerald-400 font-bold">
-            <Wifi className="w-3 h-3 animate-pulse" />
-            <span>Streaming SSE y Servidor Activo</span>
+            <Wifi className="w-3 h-3 animate-pulse shrink-0" />
+            <span>
+              {syncBadge
+                ? `${syncBadge.cloudOk ? 'Nube + ' : ''}${syncBadge.serverOk ? 'Servidor ' : ''}Activo · ${syncBadge.time}`
+                : 'Streaming SSE y Nube Activo'}
+            </span>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 bg-[#0E224A] hover:bg-[#16356E] border border-slate-600 rounded-xl text-xs font-mono font-bold text-white transition active:scale-95"
-          >
-            Volver a la Pista
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleManualSyncNow}
+              disabled={isSyncingNow}
+              className="px-2.5 py-1.5 bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-500/50 rounded-xl text-[11px] font-mono font-bold text-cyan-300 flex items-center gap-1 transition active:scale-95 disabled:opacity-50"
+              title="Forzar subida inmediata de datos actuales a seguidores"
+            >
+              <RefreshCw className={`w-3 h-3 ${isSyncingNow ? 'animate-spin' : ''}`} />
+              <span>{isSyncingNow ? 'Sincronizando...' : 'Sincronizar'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 bg-[#0E224A] hover:bg-[#16356E] border border-slate-600 rounded-xl text-xs font-mono font-bold text-white transition active:scale-95"
+            >
+              Volver a la Pista
+            </button>
+          </div>
         </div>
 
       </div>

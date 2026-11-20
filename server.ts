@@ -131,6 +131,37 @@ function broadcastSync(event: { type: string; data?: any }) {
   }
 }
 
+function isIncomingMatchFresher(existing: any, incoming: any): boolean {
+  if (!incoming || !incoming.id) return false;
+  if (!existing) return true;
+
+  const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+  const inUpdated = incoming.updatedAt ? new Date(incoming.updatedAt).getTime() : 0;
+  if (inUpdated > exUpdated && exUpdated > 0) return true;
+  if (exUpdated > inUpdated && inUpdated > 0) return false;
+
+  if (incoming.status === 'finished' && existing.status !== 'finished') return true;
+  if (existing.status === 'finished' && incoming.status !== 'finished') return false;
+
+  const exEvents = existing.events?.length || 0;
+  const inEvents = incoming.events?.length || 0;
+  if (inEvents !== exEvents) return inEvents > exEvents;
+
+  const exScore = (existing.homeScore || 0) + (existing.awayScore || 0);
+  const inScore = (incoming.homeScore || 0) + (incoming.awayScore || 0);
+  if (inScore !== exScore) return inScore > exScore;
+
+  const exMins = (existing.players || []).reduce((acc: number, p: any) => acc + (p.minutesPlayedSeconds || 0), 0);
+  const inMins = (incoming.players || []).reduce((acc: number, p: any) => acc + (p.minutesPlayedSeconds || 0), 0);
+  if (inMins !== exMins) return inMins > exMins;
+
+  if ((incoming.currentQuarter || 1) !== (existing.currentQuarter || 1)) {
+    return (incoming.currentQuarter || 1) > (existing.currentQuarter || 1);
+  }
+
+  return (incoming.currentSecondsRemaining ?? 600) < (existing.currentSecondsRemaining ?? 600);
+}
+
 async function syncServerWithFirestore() {
   try {
     const { fetchAllMatchesFromCloud, fetchAllTeamsFromCloud } = await import('./src/lib/firebase');
@@ -138,6 +169,7 @@ async function syncServerWithFirestore() {
     const cloudTeams = await fetchAllTeamsFromCloud();
 
     let changed = false;
+    const updatedMatchIds: string[] = [];
     if (Array.isArray(cloudTeams)) {
       for (const t of cloudTeams) {
         if (t && t.id && !serverDb.teams[t.id]) {
@@ -150,24 +182,19 @@ async function syncServerWithFirestore() {
     if (Array.isArray(cloudMatches) && cloudMatches.length > 0) {
       for (const m of cloudMatches) {
         if (!m || !m.id) continue;
+        if (serverDb.deletedMatchIds && serverDb.deletedMatchIds.includes(m.id)) continue;
         const existing = serverDb.matches[m.id];
-        const clEvents = m.events?.length || 0;
-        const exEvents = existing?.events?.length || 0;
-        if (!existing || clEvents > exEvents) {
+        if (isIncomingMatchFresher(existing, m)) {
           serverDb.matches[m.id] = m;
+          updatedMatchIds.push(m.id);
           changed = true;
-        } else if (clEvents === exEvents) {
-          // If existing is finished, never downgrade to live
-          if (existing.status === 'finished' && m.status !== 'finished') {
-            // Keep finished
-          } else if (m.status === 'finished' && existing.status !== 'finished') {
-            serverDb.matches[m.id] = m;
-            changed = true;
+          if (serverDb.activeMatch?.id === m.id) {
+            serverDb.activeMatch = m;
           }
         }
       }
 
-      // Check for most recent match to set as activeMatch
+      // Check for most recent match to set or refresh activeMatch
       const sortedMatches = Object.values(serverDb.matches).sort((a: any, b: any) => {
         const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : (a.date ? new Date(a.date).getTime() : 0);
         const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : (b.date ? new Date(b.date).getTime() : 0);
@@ -175,8 +202,8 @@ async function syncServerWithFirestore() {
       });
 
       const mostRecent = sortedMatches[0];
-      if (mostRecent && (!serverDb.activeMatch || serverDb.activeMatch.id !== mostRecent.id)) {
-        if (mostRecent.events && mostRecent.events.length > 0) {
+      if (mostRecent && (mostRecent.status === 'live' || (mostRecent.events && mostRecent.events.length > 0))) {
+        if (!serverDb.activeMatch || serverDb.activeMatch.id !== mostRecent.id || isIncomingMatchFresher(serverDb.activeMatch, mostRecent)) {
           serverDb.activeMatch = mostRecent;
           changed = true;
         }
@@ -186,6 +213,11 @@ async function syncServerWithFirestore() {
     if (changed) {
       saveServerSyncDb();
       console.log(`[Server] Synced with Cloud Firestore: ${Object.keys(serverDb.matches).length} matches total. Active match: ${serverDb.activeMatch?.id} (${serverDb.activeMatch?.homeTeamName} vs ${serverDb.activeMatch?.awayTeamName})`);
+      updatedMatchIds.forEach(id => {
+        if (serverDb.matches[id]) {
+          broadcastSync({ type: 'match_updated', data: serverDb.matches[id] });
+        }
+      });
       broadcastSync({ type: 'bulk_synced', data: { matchesCount: Object.keys(serverDb.matches).length } });
     }
   } catch (err) {
@@ -412,19 +444,27 @@ async function startServer() {
           });
         }
 
-        if (existingEvents > incomingEvents) {
-          const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
-          const inUpdated = match.updatedAt ? new Date(match.updatedAt).getTime() : 0;
-          // If incoming has fewer events AND is not strictly newer (e.g. from a stale tab or undo shouldn't be blocked if newer)
-          if (inUpdated <= exUpdated) {
-            return res.json({
-              success: true,
-              matchId: match.id,
-              ignored: true,
-              reason: 'protected_stale_events',
-              eventsCount: existingEvents,
-            });
-          }
+        const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const inUpdated = match.updatedAt ? new Date(match.updatedAt).getTime() : 0;
+
+        if (existingEvents > incomingEvents && inUpdated <= exUpdated) {
+          return res.json({
+            success: true,
+            matchId: match.id,
+            ignored: true,
+            reason: 'protected_stale_events',
+            eventsCount: existingEvents,
+          });
+        }
+
+        if (existingEvents === incomingEvents && inUpdated > 0 && exUpdated > 0 && inUpdated < exUpdated) {
+          return res.json({
+            success: true,
+            matchId: match.id,
+            ignored: true,
+            reason: 'protected_older_timestamp',
+            eventsCount: existingEvents,
+          });
         }
       }
 
@@ -889,31 +929,46 @@ async function startServer() {
         return res.status(400).json({ error: 'Falta objeto de partido' });
       }
 
-      // Generate human-friendly 6-char code like TAB-482 or BSK-913
-      const num = Math.floor(100 + Math.random() * 900);
-      const prefix = ['TAB', 'BSK', 'LIVE', 'ACTA', 'PLAY'][Math.floor(Math.random() * 5)];
-      const code = `${prefix}-${num}`;
-
       // Clean old codes older than 48 hours
       const cutoff = Date.now() - 48 * 3600 * 1000;
       for (const [k, v] of Object.entries(serverDb.transferCodes)) {
         if (v.createdAt < cutoff) delete serverDb.transferCodes[k];
       }
 
+      // Reuse existing active transfer code for this same game.id if available, or generate a new one
+      let code = Object.keys(serverDb.transferCodes).find(
+        k => serverDb.transferCodes[k]?.game?.id === game.id
+      );
+      if (!code) {
+        const num = Math.floor(100 + Math.random() * 900);
+        const prefix = ['TAB', 'BSK', 'LIVE', 'ACTA', 'PLAY'][Math.floor(Math.random() * 5)];
+        code = `${prefix}-${num}`;
+      }
+
+      const existing = serverDb.matches[game.id];
+      const stampedGame = {
+        ...game,
+        updatedAt: game.updatedAt || new Date().toISOString(),
+      };
+      const freshestGame = (!existing || isIncomingMatchFresher(existing, stampedGame)) ? stampedGame : existing;
+
       serverDb.transferCodes[code] = {
-        game,
+        game: freshestGame,
         createdAt: Date.now(),
       };
-      // Also ensure match is in database and active pointer is up-to-date
-      serverDb.matches[game.id] = game;
-      serverDb.activeMatch = game;
+      // Ensure match in database and active pointer reflect freshest state
+      serverDb.matches[game.id] = freshestGame;
+      if (freshestGame.status === 'live' || !serverDb.activeMatch || serverDb.activeMatch.id === game.id) {
+        serverDb.activeMatch = freshestGame;
+      }
       saveServerSyncDb();
+      broadcastSync({ type: 'match_updated', data: freshestGame });
 
       res.json({
         success: true,
         code,
         expiresIn: '48 horas',
-        matchTitle: `${game.homeTeamName || 'Local'} vs ${game.awayTeamName || 'Visitante'}`,
+        matchTitle: `${freshestGame.homeTeamName || 'Local'} vs ${freshestGame.awayTeamName || 'Visitante'}`,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -1262,9 +1317,9 @@ Revisa las estadísticas acumuladas en la biblioteca para planificar tus sesione
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`BasketStats Server running on http://0.0.0.0:${PORT}`);
-    // Sync with Cloud Firestore on boot and periodically
+    // Sync with Cloud Firestore on boot and every 15s for rapid cross-container follower parity
     syncServerWithFirestore();
-    setInterval(syncServerWithFirestore, 60000);
+    setInterval(syncServerWithFirestore, 15000);
   });
 }
 

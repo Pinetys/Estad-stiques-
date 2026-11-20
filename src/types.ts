@@ -212,6 +212,7 @@ export interface Game {
   title: string;
   date: string;
   location?: string;
+  notes?: string;
   homeTeamName: string;
   awayTeamName: string;
   homeTeamLogo?: string; // Data URL / base64 / preset emblem ID

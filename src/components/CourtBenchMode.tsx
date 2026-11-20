@@ -204,8 +204,9 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
     triggerHaptic('light', game.settings.vibrationEnabled);
     if (onOpenSpectatorQR) {
       onOpenSpectatorQR();
+    } else {
+      setShowSpectatorQRModal(true);
     }
-    setShowSpectatorQRModal(true);
   };
 
   const handleSaveRivalRoster = (awayPlayers: Player[], awayTeamName?: string) => {
@@ -1161,7 +1162,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
             }));
           }}
           onOpenCloudSync={onOpenCloudSync}
-          onOpenSpectatorQR={() => setShowSpectatorQRModal(true)}
+          onOpenSpectatorQR={handleOpenSpectatorQR}
           onOpenAISubHelper={() => setShowAISubHelperModal(true)}
           onOpenTacticalBoard={onOpenTacticalBoard}
           onOpenHistoryModal={() => setShowHistoryDrawer(true)}
@@ -1665,7 +1666,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
             setTimeoutModalTeam(team);
           }}
           onOpenProBenefits={() => setShowProBenefitsModal(true)}
-          onOpenSpectatorQR={() => setShowSpectatorQRModal(true)}
+          onOpenSpectatorQR={handleOpenSpectatorQR}
         />
       </div>
       )}
