@@ -98,7 +98,7 @@ interface CourtBenchModeProps {
   onUndoLastAction: () => void;
   onDeleteEvent?: (eventId: string) => void;
   onEditEvent?: (event: PlayEvent) => void;
-  onOpenSubstitutionModal: () => void;
+  onOpenSubstitutionModal: (returnContext?: 'free_throws' | 'timeout') => void;
   onPerformSubstitution?: (playerOutId: string, playerInId: string) => void;
   onOpenRosterModal?: () => void;
   selectedPlayerId: string | null;
@@ -933,7 +933,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                 type="button"
                 onClick={() => {
                   playSound('click', game.settings.soundEnabled);
-                  onOpenSubstitutionModal();
+                  onOpenSubstitutionModal('free_throws');
                 }}
                 className="px-2 py-0.5 bg-[#132a58] hover:bg-[#1c3f84] text-amber-300 hover:text-white border border-amber-500/60 rounded-lg text-[10px] font-mono font-bold flex items-center gap-1 active:scale-95 transition"
                 title="Realizar cambios durante tiros libres de bonus"
@@ -984,7 +984,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                 type="button"
                 onClick={() => {
                   playSound('click', game.settings.soundEnabled);
-                  onOpenSubstitutionModal();
+                  onOpenSubstitutionModal('free_throws');
                 }}
                 className="px-2 py-0.5 bg-[#132a58] hover:bg-[#1c3f84] text-amber-300 hover:text-white border border-amber-500/60 rounded-lg text-[10px] font-mono font-bold flex items-center gap-1 active:scale-95 transition"
                 title="Realizar cambios durante tiros libres de bonus del rival"
@@ -2586,7 +2586,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
                 type="button"
                 onClick={() => {
                   playSound('click', game.settings.soundEnabled);
-                  onOpenSubstitutionModal();
+                  onOpenSubstitutionModal('free_throws');
                 }}
                 className="px-2.5 py-1 bg-[#132a58] hover:bg-[#1c3f84] text-amber-300 hover:text-white border border-amber-500/60 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 transition active:scale-95 shadow-sm"
               >
@@ -2887,7 +2887,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
             setTimeoutModalTeam(null);
           }}
           onUpdateGame={onUpdateGame}
-          onOpenSubstitutions={() => onOpenSubstitutionModal()}
+          onOpenSubstitutions={() => onOpenSubstitutionModal('timeout')}
         />
       )}
 

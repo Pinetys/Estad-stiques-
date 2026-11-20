@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   AlertTriangle,
   Play,
@@ -88,6 +88,14 @@ export const FoulResolutionModal: React.FC<FoulResolutionModalProps> = ({
   const isWarningFoul = currentFouls === (game.settings.foulOutLimit || 5) - 1;
 
   const onCourtPlayers = game.players.filter(p => p.onCourt);
+
+  useEffect(() => {
+    if (!isOpponentFoul || onCourtPlayers.length === 0) return;
+    const isShooterOnCourt = onCourtPlayers.some(p => p.id === selectedShooterId);
+    if (!selectedShooterId || (!player && !isShooterOnCourt)) {
+      setSelectedShooterId(onCourtPlayers[0].id);
+    }
+  }, [isOpponentFoul, onCourtPlayers, selectedShooterId, player]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-sm overflow-y-auto overscroll-contain animate-in fade-in duration-200">

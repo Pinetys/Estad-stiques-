@@ -16,7 +16,7 @@ import { InformativeMobileView } from './components/InformativeMobileView';
 import { BoxScoreTable } from './components/BoxScoreTable';
 import { ChartsAndStats } from './components/ChartsAndStats';
 import { PlayByPlay } from './components/PlayByPlay';
-import { SubstitutionModal } from './components/SubstitutionModal';
+import { SubstitutionModal, SubstitutionReturnContext } from './components/SubstitutionModal';
 import { ShareExportModal } from './components/ShareExportModal';
 import { TeamRosterModal } from './components/TeamRosterModal';
 import { NewGameModal } from './components/NewGameModal';
@@ -1234,6 +1234,7 @@ export default function App() {
 
   // Modals
   const [showSubModal, setShowSubModal] = useState(false);
+  const [subModalReturnContext, setSubModalReturnContext] = useState<SubstitutionReturnContext>(null);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showRosterModal, setShowRosterModal] = useState(false);
   const [showNewGameModal, setShowNewGameModal] = useState(false);
@@ -1255,6 +1256,11 @@ export default function App() {
   const [editingPlayEvent, setEditingPlayEvent] = useState<PlayEvent | null>(null);
   const [showPWAInstallModal, setShowPWAInstallModal] = useState(false);
   const [showGameSettingsModal, setShowGameSettingsModal] = useState(false);
+
+  const handleOpenSubstitutionModal = (returnContext?: 'free_throws' | 'timeout') => {
+    setSubModalReturnContext(returnContext ?? (foulResolutionData ? 'free_throws' : null));
+    setShowSubModal(true);
+  };
 
   const handleRecordFreeThrowFromFoul = ({
     isOpponent,
@@ -2806,7 +2812,7 @@ export default function App() {
           onUndoLastAction={handleUndoLastAction}
           onDeleteEvent={handleDeleteEvent}
           onEditEvent={setEditingPlayEvent}
-          onOpenSubstitutionModal={() => setShowSubModal(true)}
+          onOpenSubstitutionModal={handleOpenSubstitutionModal}
           onOpenRosterModal={() => setShowRosterModal(true)}
           onPerformSubstitution={handlePerformSubstitution}
           selectedPlayerId={selectedPlayerId}
@@ -3666,7 +3672,7 @@ export default function App() {
               <InformativeMobileView
                 game={game}
                 onToggleCourtMode={toggleCourtMode}
-                onOpenSubstitutionModal={() => setShowSubModal(true)}
+                onOpenSubstitutionModal={() => handleOpenSubstitutionModal()}
                 onOpenRosterModal={() => setShowRosterModal(true)}
                 onUpdateGame={handleUpdateGame}
                 onOpenTacticalBoard={() => setShowTacticalBoardModal(true)}
@@ -3916,15 +3922,6 @@ export default function App() {
         <AICoachReportModal game={game} onClose={() => setShowAICoachModal(false)} />
       )}
 
-      {showSubModal && (
-        <SubstitutionModal
-          game={game}
-          onClose={() => setShowSubModal(false)}
-          onPerformSubstitution={handlePerformSubstitution}
-          onPerformMultipleSubstitutions={handlePerformMultipleSubstitutions}
-        />
-      )}
-
       {showShareModal && (
         <ShareExportModal
           game={game}
@@ -4141,7 +4138,7 @@ export default function App() {
           onClose={() => setFoulResolutionData(null)}
           onResumeClock={handleResumeClockFromFoul}
           onRecordFreeThrow={handleRecordFreeThrowFromFoul}
-          onOpenSubstitutions={() => setShowSubModal(true)}
+          onOpenSubstitutions={() => handleOpenSubstitutionModal('free_throws')}
         />
       )}
 
@@ -4211,6 +4208,20 @@ export default function App() {
           game={game}
           onClose={() => setEditingPlayEvent(null)}
           onSaveEvent={handleEditEvent}
+        />
+      )}
+
+      {/* Substitution Modal rendered last with highest z-index so it overlays Free Throws & Timeout cleanly and returns to them on close */}
+      {showSubModal && (
+        <SubstitutionModal
+          game={game}
+          returnContext={subModalReturnContext || (foulResolutionData ? 'free_throws' : null)}
+          onClose={() => {
+            setShowSubModal(false);
+            setSubModalReturnContext(null);
+          }}
+          onPerformSubstitution={handlePerformSubstitution}
+          onPerformMultipleSubstitutions={handlePerformMultipleSubstitutions}
         />
       )}
 

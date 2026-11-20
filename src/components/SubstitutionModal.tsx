@@ -25,6 +25,8 @@ import {
 } from 'lucide-react';
 import { SubstitutionAIHelper } from './SubstitutionAIHelper';
 
+export type SubstitutionReturnContext = 'free_throws' | 'timeout' | null;
+
 interface PlannedSub {
   playerInId: string;
   playerOutId: string;
@@ -35,6 +37,7 @@ interface SubstitutionModalProps {
   onClose: () => void;
   onPerformSubstitution: (playerOutId: string, playerInId: string) => void;
   onPerformMultipleSubstitutions?: (subs: Array<{ playerOutId: string; playerInId: string }>) => void;
+  returnContext?: SubstitutionReturnContext;
 }
 
 export const SubstitutionModal: React.FC<SubstitutionModalProps> = ({
@@ -42,6 +45,7 @@ export const SubstitutionModal: React.FC<SubstitutionModalProps> = ({
   onClose,
   onPerformSubstitution,
   onPerformMultipleSubstitutions,
+  returnContext = null,
 }) => {
   const playersOnCourt = game.players.filter(p => p.onCourt);
   const benchPlayers = game.players.filter(p => !p.onCourt);
@@ -174,8 +178,15 @@ export const SubstitutionModal: React.FC<SubstitutionModalProps> = ({
     onClose();
   };
 
+  const returnDestinationLabel =
+    returnContext === 'free_throws'
+      ? 'Tiros Libres'
+      : returnContext === 'timeout'
+      ? 'Tiempo Muerto'
+      : null;
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain animate-in fade-in">
+    <div className="fixed inset-0 z-[100000] bg-black/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain animate-in fade-in">
       <div className="bg-[#15171e] border border-neutral-700 rounded-2xl max-w-2xl lg:max-w-3xl w-full p-3.5 sm:p-4 shadow-2xl space-y-3 max-h-[94dvh] flex flex-col my-auto overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between pb-2 border-b border-neutral-800 shrink-0">
@@ -221,11 +232,21 @@ export const SubstitutionModal: React.FC<SubstitutionModalProps> = ({
             <button
               onClick={onClose}
               className="w-7 h-7 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 flex items-center justify-center text-xs font-bold border border-neutral-700 transition"
+              title={returnDestinationLabel ? `Volver a ${returnDestinationLabel}` : 'Cerrar'}
             >
               ✕
             </button>
           </div>
         </div>
+
+        {/* Return Context Banner when opened from Free Throws or Timeout */}
+        {returnDestinationLabel && (
+          <div className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/45 text-amber-200 text-[11px] font-mono flex items-center justify-between gap-2 shrink-0">
+            <span>
+              ↩️ <strong>{returnDestinationLabel} en espera:</strong> al confirmar o volver regresarás directamente para continuar.
+            </span>
+          </div>
+        )}
 
         {/* Embedded Substitution AI Helper */}
         {showAIHelper && (
@@ -584,21 +605,23 @@ export const SubstitutionModal: React.FC<SubstitutionModalProps> = ({
         <div className="pt-1 flex items-center gap-2 shrink-0">
           <button
             onClick={onClose}
-            className="w-1/3 py-2.5 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 font-bold rounded-xl text-xs border border-neutral-700 transition"
+            className="w-1/3 py-2.5 px-2 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 font-bold rounded-xl text-xs border border-neutral-700 transition truncate"
           >
-            Cancelar
+            {returnDestinationLabel ? `← Volver a ${returnDestinationLabel}` : 'Cancelar'}
           </button>
 
           <button
             id="confirm-multiple-subs-btn"
             disabled={plannedSubs.length === 0}
             onClick={handleConfirmSubs}
-            className="w-2/3 py-2.5 bg-gradient-to-r from-orange-600 to-amber-500 hover:from-orange-500 hover:to-amber-400 active:scale-95 disabled:opacity-30 disabled:pointer-events-none text-white font-black rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg border border-orange-400/60 transition"
+            className="w-2/3 py-2.5 px-2 bg-gradient-to-r from-orange-600 to-amber-500 hover:from-orange-500 hover:to-amber-400 active:scale-95 disabled:opacity-30 disabled:pointer-events-none text-white font-black rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg border border-orange-400/60 transition"
           >
-            <Check className="w-4 h-4 stroke-[3]" />
-            <span>
+            <Check className="w-4 h-4 stroke-[3] shrink-0" />
+            <span className="truncate">
               {plannedSubs.length === 0
                 ? 'Selecciona quién entra y quién sale'
+                : returnDestinationLabel
+                ? `Confirmar ${plannedSubs.length === 1 ? '1 Cambio' : `${plannedSubs.length} Cambios`} y Volver`
                 : plannedSubs.length === 1
                 ? 'Confirmar 1 Cambio'
                 : `Confirmar ${plannedSubs.length} Cambios a la vez`}
