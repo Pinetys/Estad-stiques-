@@ -160,25 +160,6 @@ export const ScoreHeader: React.FC<ScoreHeaderProps> = ({
     });
     saveGameToLibrary(finishedGame);
     onUpdateGame(() => finishedGame);
-
-    try {
-      fetch('/api/sync/match', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ match: finishedGame }),
-      }).catch(() => {});
-    } catch {}
-
-    if (typeof window !== 'undefined') {
-      import('../lib/syncEngine').then(({ syncEngine }) => {
-        syncEngine.saveAndSyncMatch(finishedGame, { immediate: true });
-      }).catch(() => {});
-
-      import('../lib/firebase').then(({ syncMatchToCloud }) => {
-        syncMatchToCloud(finishedGame).catch(() => {});
-      }).catch(() => {});
-    }
-
     sendMatchToCoachPinety(finishedGame, { isAutomatic: true, force: true }).catch(() => {});
     setShowCloseMatchModal(false);
   };

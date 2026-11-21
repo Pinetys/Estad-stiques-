@@ -24,8 +24,11 @@ import {
   fetchAllMatchesFromCloud,
   fetchMatchFromCloud,
   fetchAllTeamsFromCloud,
+  fetchActiveMatchMetadataFromCloud,
   isFirebaseConfigured,
   isFirestoreQuotaExceeded,
+  resetFirestoreQuotaExceeded,
+  lastFirestoreErrorMessage,
 } from './firebase';
 
 export interface SyncEngineStatus {
@@ -35,6 +38,7 @@ export interface SyncEngineStatus {
   serverMatchesCount: number;
   serverTeamsCount: number;
   pendingOfflineCount: number;
+  pendingCloudCount: number;
   errorMessage?: string;
   activeRemoteMatch?: Game | null;
 }
@@ -44,12 +48,15 @@ type MatchUpdateListener = (updatedMatch: Game) => void;
 type RemoteMatchDetectedListener = (match: Game, isNewerSession: boolean) => void;
 
 const OFFLINE_QUEUE_KEY = 'basketstats_offline_queue_v3';
+const CLOUD_PENDING_MATCH_IDS_KEY = 'basketstats_cloud_pending_match_ids_v1';
 
 interface QueuedMutation {
   type: 'match' | 'team';
   id: string;
   data: any;
   timestamp: number;
+  pendingServer?: boolean;
+  pendingCloud?: boolean;
 }
 
 export interface QRGameValidationResult {
@@ -206,6 +213,38 @@ function saveOfflineQueue(queue: QueuedMutation[]): void {
   }
 }
 
+export function getPendingCloudMatchIdsList(): string[] {
+  try {
+    const raw = localStorage.getItem(CLOUD_PENDING_MATCH_IDS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingCloudMatchIdsList(ids: string[]): void {
+  try {
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    localStorage.setItem(CLOUD_PENDING_MATCH_IDS_KEY, JSON.stringify(unique));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('basketstats-cloud-pending-updated', { detail: { pendingIds: unique } }));
+    }
+  } catch {}
+}
+
+function markMatchCloudPending(matchId: string, pending: boolean): void {
+  if (!matchId) return;
+  const current = getPendingCloudMatchIdsList();
+  if (pending) {
+    if (!current.includes(matchId)) {
+      savePendingCloudMatchIdsList([...current, matchId]);
+    }
+  } else if (current.includes(matchId)) {
+    savePendingCloudMatchIdsList(current.filter(id => id !== matchId));
+  }
+}
+
 class AutoSyncManager {
   private statusListeners: Set<SyncListener> = new Set();
   private matchUpdateListeners: Set<MatchUpdateListener> = new Set();
@@ -220,6 +259,8 @@ class AutoSyncManager {
   private lastSavedGameHash: string = '';
   private debounceTimer: any = null;
   private watchedMatchId: string | null = null;
+  private lastKnownServerUpdate: number = 0;
+  private lastRealtimeDeliveryAt: Map<string, number> = new Map();
 
   public currentStatus: SyncEngineStatus = {
     status: 'connected',
@@ -228,7 +269,17 @@ class AutoSyncManager {
     serverMatchesCount: 0,
     serverTeamsCount: 0,
     pendingOfflineCount: 0,
+    pendingCloudCount: getPendingCloudMatchIdsList().length,
   };
+
+  public getPendingCloudMatchIds(): Set<string> {
+    return new Set(getPendingCloudMatchIdsList());
+  }
+
+  public isMatchPendingCloud(matchId: string): boolean {
+    if (!matchId) return false;
+    return getPendingCloudMatchIdsList().includes(matchId);
+  }
 
   public subscribeStatus(listener: SyncListener): () => void {
     this.statusListeners.add(listener);
@@ -257,6 +308,26 @@ class AutoSyncManager {
     });
   }
 
+  private isSpectatorUrlActive(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      const p = new URLSearchParams(window.location.search);
+      const mode = p.get('mode') || p.get('role');
+      return Boolean(
+        p.get('pair') ||
+          p.get('code') ||
+          p.get('match') ||
+          p.get('matchId') ||
+          p.get('id') ||
+          mode === 'spectator' ||
+          mode === 'monitor' ||
+          mode === 'live'
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Start the real-time background sync engine
    */
@@ -264,19 +335,33 @@ class AutoSyncManager {
     if (this.isStarted) return;
     this.isStarted = true;
 
+    const isSpectatorBoot = getDeviceRole() === 'spectator' || this.isSpectatorUrlActive();
+
     // 1. Setup SSE stream for instant real-time pushes
     this.connectSSE();
 
-    // 2. Initial complete sync
-    this.syncAll({ force: true });
+    // 2. Initial complete sync (skip full-DB scan for QR spectators who load only their target match)
+    if (!isSpectatorBoot) {
+      this.syncAll({ force: true });
+    }
 
     // 3. Setup window lifecycle listeners
     window.addEventListener('online', () => {
-      this.syncAll({ force: true });
+      if (getDeviceRole() === 'spectator' && this.watchedMatchId) {
+        this.checkWatchedMatchUpdate(this.watchedMatchId, { forceCloud: true });
+      } else {
+        this.syncAll({ force: true });
+      }
       this.connectSSE();
     });
 
     window.addEventListener('focus', () => {
+      if (getDeviceRole() === 'spectator') {
+        if (this.watchedMatchId) {
+          this.checkWatchedMatchUpdate(this.watchedMatchId, { forceCloud: true });
+        }
+        return;
+      }
       this.syncAll({ force: false });
     });
 
@@ -306,6 +391,12 @@ class AutoSyncManager {
           status: 'connected',
           engineMode: isFirestoreQuotaExceeded || this.firestoreQuotaExceeded ? 'server-only' : 'dual',
         });
+        if (getDeviceRole() === 'spectator') {
+          if (this.watchedMatchId) {
+            this.checkWatchedMatchUpdate(this.watchedMatchId, { forceCloud: true });
+          }
+          return;
+        }
         // Immediately catch up on any updates from tablet or other devices
         this.syncAll({ force: false });
       };
@@ -348,7 +439,7 @@ class AutoSyncManager {
   public setWatchedMatchId(id: string | null): void {
     this.watchedMatchId = id ? id.trim() : null;
     if (this.watchedMatchId) {
-      this.checkWatchedMatchUpdate(this.watchedMatchId);
+      this.checkWatchedMatchUpdate(this.watchedMatchId, { forceCloud: true });
     }
   }
 
@@ -356,11 +447,20 @@ class AutoSyncManager {
     return this.watchedMatchId;
   }
 
+  public notifyRealtimeMatchDelivery(matchId: string): void {
+    if (!matchId) return;
+    this.lastRealtimeDeliveryAt.set(matchId.trim().toLowerCase(), Date.now());
+  }
+
   /**
-   * Directly poll the tracked spectator match with dual Server + Cloud Firestore redundancy
-   * Guarantees followers never block in 4th quarter or on network quirks.
+   * Directly poll the tracked spectator match with dual Server + Cloud Firestore redundancy.
+   * Always checks same-origin Express server (zero Firestore quota), and queries Cloud Firestore
+   * on explicit refresh/mount or when the real-time onSnapshot stream hasn't delivered recently.
    */
-  public async checkWatchedMatchUpdate(matchId?: string): Promise<Game | null> {
+  public async checkWatchedMatchUpdate(
+    matchId?: string,
+    options: { forceCloud?: boolean } = {}
+  ): Promise<Game | null> {
     const targetId = matchId ? matchId.trim() : this.watchedMatchId;
     if (!targetId) return null;
 
@@ -386,8 +486,11 @@ class AutoSyncManager {
       return null;
     };
 
+    const lastRealtime = this.lastRealtimeDeliveryAt.get(targetId.toLowerCase()) || 0;
+    const shouldQueryCloud = Boolean(options.forceCloud) || Date.now() - lastRealtime > 10000;
+
     const fetchCloudCandidate = async (): Promise<Game | null> => {
-      if (!isFirebaseConfigured || this.firestoreQuotaExceeded) return null;
+      if (!isFirebaseConfigured || !shouldQueryCloud) return null;
       try {
         const cloudGame = await fetchMatchFromCloud(targetId);
         if (cloudGame) {
@@ -426,14 +529,27 @@ class AutoSyncManager {
   public async checkServerUpdates(): Promise<void> {
     if (this.isSyncing) return;
     try {
-      // 1. If following a match as spectator, actively fetch its live status
+      const currentRole = getDeviceRole();
+      const isSpectatorRole = currentRole === 'spectator';
+
+      // 1. If following a match as spectator/monitor, actively fetch its live status
       if (this.watchedMatchId) {
-        await this.checkWatchedMatchUpdate();
+        await this.checkWatchedMatchUpdate(this.watchedMatchId, { forceCloud: false });
+      }
+
+      // Spectators must NOT trigger full-database syncAll() scans every 6s
+      if (isSpectatorRole) {
+        return;
+      }
+
+      // Flush any pending cloud/offline mutations in background (recorder only)
+      if (getOfflineQueue().length > 0 || getPendingCloudMatchIdsList().length > 0) {
+        this.flushOfflineQueue().catch(() => {});
       }
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 4000);
-      const res = await fetch('/api/sync/status', { signal: controller.signal });
+      const res = await fetch('/api/sync/status', { signal: controller.signal, cache: 'no-store' });
       clearTimeout(timeoutId);
       if (!res.ok) return;
       const data = await res.json();
@@ -442,11 +558,15 @@ class AutoSyncManager {
         status: 'connected',
         serverMatchesCount: data.matchesCount || 0,
         serverTeamsCount: data.teamsCount || 0,
+        pendingOfflineCount: getOfflineQueue().length,
+        pendingCloudCount: getPendingCloudMatchIdsList().length,
       });
 
-      // If server has more matches than local, pull without force re-push
       const localMatches = getSavedGamesFromStorage();
-      if (data.matchesCount > localMatches.length) {
+      const serverLastUpdate = Number(data.lastUpdate || 0);
+      const hasNewServerRevision = serverLastUpdate > 0 && serverLastUpdate !== this.lastKnownServerUpdate;
+      if (hasNewServerRevision || data.matchesCount !== localMatches.length) {
+        this.lastKnownServerUpdate = serverLastUpdate;
         await this.syncAll({ force: false });
       }
     } catch {
@@ -521,11 +641,11 @@ class AutoSyncManager {
         console.warn('Server sync fetch error (offline or timeout):', err);
       }
 
-      // 3. Fetch Firestore state (bounded by 6s timeout in firebase.ts)
+      // 3. Always attempt Firestore reads (even if a previous write had a cooldown)
       let cloudMatches: Game[] = [];
       let cloudTeams: TeamProfile[] = [];
 
-      if (isFirebaseConfigured && !this.firestoreQuotaExceeded) {
+      if (isFirebaseConfigured) {
         try {
           const [fMatches, fTeams] = await Promise.all([
             fetchAllMatchesFromCloud(),
@@ -533,6 +653,9 @@ class AutoSyncManager {
           ]);
           cloudMatches = fMatches;
           cloudTeams = fTeams;
+          if (fMatches.length > 0 || fTeams.length > 0) {
+            this.firestoreQuotaExceeded = false;
+          }
         } catch (fErr: any) {
           const isQuota = fErr?.message?.includes('RESOURCE_EXHAUSTED') || fErr?.message?.includes('Quota exceeded');
           if (isQuota) {
@@ -556,7 +679,7 @@ class AutoSyncManager {
         localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(mergedMatches));
       } catch {}
 
-      // Push missing or richer local matches/teams to server on forced sync (recorder devices only!)
+      // Push missing or richer local matches/teams to Server & Firestore on forced sync (recorder devices only!)
       const isObserver = getDeviceRole() === 'spectator' || getDeviceRole() === 'monitor';
       if (options.force && !isObserver) {
         const currentLocalMatches = getSavedGamesFromStorage();
@@ -579,16 +702,44 @@ class AutoSyncManager {
         if (hasRicherOrMissingOnServer || hasMissingTeamsOnServer) {
           this.pushBulkToServer(currentLocalMatches, currentLocalTeams).catch(() => {});
         }
+
+        // Also ensure any finished local match missing or non-finished in Firestore gets pushed
+        if (isFirebaseConfigured) {
+          const cloudMatchMap = new Map(cloudMatches.map(c => [c.id, c]));
+          const pendingForCloud = currentLocalMatches.filter(lm => {
+            if (isDemoGame(lm)) return false;
+            const cm = cloudMatchMap.get(lm.id);
+            if (!cm) return lm.status === 'finished' || (lm.events?.length || 0) > 0;
+            if (lm.status === 'finished' && cm.status !== 'finished') return true;
+            const lEvents = lm.events?.length || 0;
+            const cEvents = cm.events?.length || 0;
+            if (lEvents > cEvents) return true;
+            const lUpdated = lm.updatedAt ? new Date(lm.updatedAt).getTime() : 0;
+            const cUpdated = cm.updatedAt ? new Date(cm.updatedAt).getTime() : 0;
+            return lm.status === 'finished' && lUpdated > cUpdated + 2000;
+          });
+
+          if (pendingForCloud.length > 0) {
+            pendingForCloud.forEach(m => markMatchCloudPending(m.id, true));
+            syncBulkToCloud(pendingForCloud, currentLocalTeams, { bypassQuotaCooldown: true })
+              .then(res => {
+                (res.uploadedMatchIds || []).forEach(id => markMatchCloudPending(id, false));
+                this.notifyStatus({ pendingCloudCount: getPendingCloudMatchIdsList().length });
+              })
+              .catch(() => {});
+          }
+        }
       }
 
       this.lastSyncTime = new Date();
       this.notifyStatus({
         status: 'connected',
-        engineMode: this.firestoreQuotaExceeded ? 'server-only' : 'dual',
+        engineMode: isFirestoreQuotaExceeded || this.firestoreQuotaExceeded ? 'server-only' : 'dual',
         lastSyncTime: this.lastSyncTime,
         serverMatchesCount: Math.max(serverMatches.length, mergedMatches.length),
         serverTeamsCount: Math.max(serverTeams.length, mergedTeams.length),
         pendingOfflineCount: getOfflineQueue().length,
+        pendingCloudCount: getPendingCloudMatchIdsList().length,
         activeRemoteMatch: serverActiveMatch,
       });
 
@@ -647,8 +798,13 @@ class AutoSyncManager {
 
     // Create structural fingerprint vs clock fingerprint
     const courtSignature = (stampedGame.players || []).filter(p => p.onCourt).map(p => p.id).sort().join(',');
-    const latestEv = stampedGame.events?.[0]?.id || '';
-    const structuralSignature = `${stampedGame.id}_${stampedGame.homeScore}_${stampedGame.awayScore}_${stampedGame.events?.length || 0}_${stampedGame.currentQuarter}_${stampedGame.status}_${stampedGame.isClockRunning}_${stampedGame.homeQuarterFouls}_${stampedGame.awayQuarterFouls}_${stampedGame.homeTimeouts}_${stampedGame.awayTimeouts}_${courtSignature}_${latestEv}`;
+    const latestEvObj = stampedGame.events?.[0];
+    const latestEv = latestEvObj
+      ? `${latestEvObj.id}:${latestEvObj.pointsAdded || 0}:${latestEvObj.assistedByPlayerId || ''}:${latestEvObj.shotLocation ? `${latestEvObj.shotLocation.x},${latestEvObj.shotLocation.y}` : ''}`
+      : '';
+    const awaySig = (stampedGame.awayPlayers || []).map(p => `${p.number}:${p.name}`).join(',');
+    const shotPausedSig = !stampedGame.isClockRunning ? `_${stampedGame.shotClockSeconds ?? 24}` : '';
+    const structuralSignature = `${stampedGame.id}_${stampedGame.homeScore}_${stampedGame.awayScore}_${stampedGame.events?.length || 0}_${stampedGame.currentQuarter}_${stampedGame.status}_${stampedGame.isClockRunning}_${stampedGame.homeQuarterFouls}_${stampedGame.awayQuarterFouls}_${stampedGame.homeTimeouts}_${stampedGame.awayTimeouts}_${stampedGame.homeTeamName}_${stampedGame.awayTeamName}_${courtSignature}_${latestEv}_${awaySig}${shotPausedSig}`;
     const dataHash = `${structuralSignature}_${Math.floor(stampedGame.currentSecondsRemaining || 0)}`;
     if (dataHash === this.lastSavedGameHash && !options.immediate) {
       return;
@@ -657,14 +813,30 @@ class AutoSyncManager {
     const isStructuralUpdate = structuralSignature !== prevStructural;
     this.lastSavedGameHash = dataHash;
 
+    // Keep local flag in sync with firebase.ts cooldown auto-expiry
+    if (this.firestoreQuotaExceeded && !isFirestoreQuotaExceeded) {
+      this.firestoreQuotaExceeded = false;
+    }
+
     const executePush = async () => {
       let serverOk = false;
       let cloudOk = false;
+      const isFinished = stampedGame.status === 'finished';
+      const shouldBypassCooldown = isFinished || Boolean(options.immediate) || isStructuralUpdate;
 
       // 1. Post to Cloud Firestore (real-time cross-device sync)
-      if (isFirebaseConfigured && !this.firestoreQuotaExceeded) {
+      if (isFirebaseConfigured && (!this.firestoreQuotaExceeded || shouldBypassCooldown)) {
         try {
-          cloudOk = await syncMatchToCloud(stampedGame);
+          cloudOk = await syncMatchToCloud(stampedGame, isFinished, {
+            bypassQuotaCooldown: shouldBypassCooldown,
+            timeoutMs: isFinished ? 12000 : 8000,
+          });
+          if (cloudOk) {
+            this.firestoreQuotaExceeded = false;
+            markMatchCloudPending(stampedGame.id, false);
+          } else {
+            this.firestoreQuotaExceeded = isFirestoreQuotaExceeded;
+          }
         } catch (err: any) {
           if (err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota exceeded')) {
             this.firestoreQuotaExceeded = true;
@@ -686,18 +858,37 @@ class AutoSyncManager {
         // Server unreachable, will queue
       }
 
+      // CRITICAL: If Firestore failed while configured (especially on finished/important updates),
+      // keep it queued for Cloud retry even if local serverOk === true!
+      const needsCloudRetry = isFirebaseConfigured && !cloudOk && (isFinished || Boolean(options.immediate) || !serverOk);
+      if (needsCloudRetry) {
+        markMatchCloudPending(stampedGame.id, true);
+        this.queueOfflineMutation('match', stampedGame.id, stampedGame, {
+          pendingServer: !serverOk,
+          pendingCloud: true,
+        });
+      } else if (!serverOk) {
+        this.queueOfflineMutation('match', stampedGame.id, stampedGame, {
+          pendingServer: true,
+          pendingCloud: isFirebaseConfigured && !cloudOk,
+        });
+      }
+
+      const pendingCloudCount = getPendingCloudMatchIdsList().length;
       if (serverOk || cloudOk) {
         this.notifyStatus({
           status: 'connected',
+          engineMode: cloudOk ? 'dual' : 'server-only',
           lastSyncTime: new Date(),
           pendingOfflineCount: getOfflineQueue().length,
+          pendingCloudCount,
+          errorMessage: !cloudOk && isFinished ? (lastFirestoreErrorMessage || 'Pendiente de subir a la nube') : undefined,
         });
       } else {
-        // Queue offline for later flush
-        this.queueOfflineMutation('match', stampedGame.id, stampedGame);
         this.notifyStatus({
           status: 'offline',
           pendingOfflineCount: getOfflineQueue().length,
+          pendingCloudCount,
         });
       }
     };
@@ -712,12 +903,13 @@ class AutoSyncManager {
   }
 
   /**
-   * Immediately push a match to both Server and Firestore and await completion (used by QR modal)
+   * Immediately push a match to both Server and Firestore and await completion (used by QR modal & Acta import)
    */
-  public async saveAndSyncMatchNow(game: Game): Promise<{ serverOk: boolean; cloudOk: boolean }> {
+  public async saveAndSyncMatchNow(game: Game): Promise<{ serverOk: boolean; cloudOk: boolean; errorMessage?: string }> {
     if (!game || !game.id || isDemoGame(game)) {
       return { serverOk: false, cloudOk: false };
     }
+
     const stampedGame: Game = {
       ...game,
       updatedAt: game.updatedAt || new Date().toISOString(),
@@ -732,13 +924,21 @@ class AutoSyncManager {
     saveGamesToStorage(updated);
 
     const pushCloud = async (): Promise<boolean> => {
-      if (!isFirebaseConfigured || this.firestoreQuotaExceeded) return false;
+      if (!isFirebaseConfigured) return false;
       try {
-        return await syncMatchToCloud(stampedGame);
+        resetFirestoreQuotaExceeded();
+        this.firestoreQuotaExceeded = false;
+        const ok = await syncMatchToCloud(stampedGame, stampedGame.status === 'finished', {
+          bypassQuotaCooldown: true,
+          timeoutMs: 12000,
+        });
+        markMatchCloudPending(stampedGame.id, !ok);
+        return ok;
       } catch (err: any) {
         if (err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota exceeded')) {
           this.firestoreQuotaExceeded = true;
         }
+        markMatchCloudPending(stampedGame.id, true);
         return false;
       }
     };
@@ -757,14 +957,22 @@ class AutoSyncManager {
     };
 
     const [cloudOk, serverOk] = await Promise.all([pushCloud(), pushServer()]);
-    if (serverOk || cloudOk) {
-      this.notifyStatus({
-        status: 'connected',
-        lastSyncTime: new Date(),
-        pendingOfflineCount: getOfflineQueue().length,
+    if (!cloudOk && isFirebaseConfigured) {
+      this.queueOfflineMutation('match', stampedGame.id, stampedGame, {
+        pendingServer: !serverOk,
+        pendingCloud: true,
       });
     }
-    return { serverOk, cloudOk };
+    const cloudErr = !cloudOk && isFirebaseConfigured ? (lastFirestoreErrorMessage || 'No se pudo confirmar subida a Firestore') : undefined;
+    this.notifyStatus({
+      status: serverOk || cloudOk ? 'connected' : 'offline',
+      engineMode: cloudOk ? 'dual' : 'server-only',
+      lastSyncTime: new Date(),
+      pendingOfflineCount: getOfflineQueue().length,
+      pendingCloudCount: getPendingCloudMatchIdsList().length,
+      errorMessage: cloudErr,
+    });
+    return { serverOk, cloudOk, errorMessage: cloudErr };
   }
 
   /**
@@ -862,10 +1070,19 @@ class AutoSyncManager {
       console.warn('Server bulk sync warning:', sErr);
     }
 
-    // 2. Also push directly to Cloud Firestore (with writeBatch and 7s chunk timeout)
-    if (isFirebaseConfigured && !this.firestoreQuotaExceeded) {
+    // 2. Also push directly to Cloud Firestore (with bypassQuotaCooldown so finished matches & manual sync always try!)
+    if (isFirebaseConfigured) {
       try {
-        await syncBulkToCloud(allMatches, allTeams);
+        resetFirestoreQuotaExceeded();
+        this.firestoreQuotaExceeded = false;
+        const bulkRes = await syncBulkToCloud(allMatches, allTeams, { bypassQuotaCooldown: true });
+        (bulkRes.uploadedMatchIds || []).forEach(id => markMatchCloudPending(id, false));
+        const unuploaded = allMatches.filter(m => m && m.id && !bulkRes.uploadedMatchIds.includes(m.id));
+        unuploaded.forEach(m => markMatchCloudPending(m.id, true));
+        this.notifyStatus({
+          engineMode: bulkRes.uploadedMatches > 0 ? 'dual' : 'server-only',
+          pendingCloudCount: getPendingCloudMatchIdsList().length,
+        });
       } catch (fErr) {
         console.warn('Firestore bulk sync notice:', fErr);
       }
@@ -935,35 +1152,73 @@ class AutoSyncManager {
   }
 
   /**
-   * Fetch match using 6-digit PIN code (cross-checked with Firestore if fresher)
+   * Fetch match using 6-digit PIN code (cross-checked with Firestore and cross-origin suffix fallback)
    */
   public async fetchGameByTransferCode(code: string): Promise<Game> {
     const cleanCode = code.trim().toUpperCase();
-    const res = await fetch(`/api/sync/get-transfer-code/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Código no encontrado o caducado');
-    }
-    const data = await res.json();
-    const validation = validateQRGameData(data.game, `PIN Code: ${cleanCode}`);
-    if (!validation.isValid || !validation.game) {
-      throw new Error(`Datos de partido incompletos o corruptos: ${validation.errors.join('; ')}`);
-    }
+    const alphaNum = cleanCode.replace(/[^A-Z0-9]/g, '');
+    const numericOrSuffix = cleanCode.includes('-') ? cleanCode.split('-').pop() || alphaNum : alphaNum;
 
-    let best = validation.game;
-    if (isFirebaseConfigured && !this.firestoreQuotaExceeded && best.id) {
+    try {
+      const res = await fetch(`/api/sync/get-transfer-code/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        const validation = validateQRGameData(data.game, `PIN Code: ${cleanCode}`);
+        if (validation.isValid && validation.game) {
+          let best = validation.game;
+          if (isFirebaseConfigured && best.id) {
+            try {
+              const cloudGame = await fetchMatchFromCloud(best.id);
+              if (cloudGame) {
+                const cloudVal = validateQRGameData(cloudGame, `PIN Cloud Cross-Check: ${cleanCode}`);
+                if (cloudVal.isValid && cloudVal.game) {
+                  best = resolveFreshestMatch(best, cloudVal.game);
+                }
+              }
+            } catch {}
+          }
+          return best;
+        }
+      }
+    } catch {}
+
+    // Cross-origin fallback (e.g. coach on ais-dev generated PIN, spectator/PC is on ais-pre):
+    // 1. Check Cloud Firestore active_match pointer first (1 read)
+    if (isFirebaseConfigured) {
       try {
-        const cloudGame = await fetchMatchFromCloud(best.id);
-        if (cloudGame) {
-          const cloudVal = validateQRGameData(cloudGame, `PIN Cloud Cross-Check: ${cleanCode}`);
-          if (cloudVal.isValid && cloudVal.game) {
-            best = resolveFreshestMatch(best, cloudVal.game);
+        const activeMeta = await fetchActiveMatchMetadataFromCloud();
+        if (activeMeta?.activeGameId) {
+          const activeIdNorm = activeMeta.activeGameId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+          if (numericOrSuffix.length >= 3 && activeIdNorm.endsWith(numericOrSuffix)) {
+            const activeCloud = await fetchMatchFromCloud(activeMeta.activeGameId);
+            const val = validateQRGameData(activeCloud, `PIN Cloud Active: ${cleanCode}`);
+            if (val.isValid && val.game) return val.game;
+          }
+        }
+      } catch {}
+
+      // 2. Direct match ID probe if user entered an ID, or search Cloud matches by ID suffix
+      try {
+        if (code.trim().length > 6) {
+          const direct = await fetchMatchFromCloud(code.trim());
+          const val = validateQRGameData(direct, `PIN Direct Cloud: ${code.trim()}`);
+          if (val.isValid && val.game) return val.game;
+        }
+        if (numericOrSuffix.length >= 3) {
+          const allCloud = await fetchAllMatchesFromCloud();
+          const matched = allCloud.find(m => {
+            const normId = (m.id || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+            return normId.endsWith(numericOrSuffix);
+          });
+          if (matched) {
+            const val = validateQRGameData(matched, `PIN Suffix Cloud Match: ${cleanCode}`);
+            if (val.isValid && val.game) return val.game;
           }
         }
       } catch {}
     }
 
-    return best;
+    throw new Error('Código no encontrado o caducado. Comprueba el PIN o escanea el código QR.');
   }
 
   /**
@@ -987,7 +1242,7 @@ class AutoSyncManager {
     };
 
     const fetchCloudById = async (): Promise<Game | null> => {
-      if (!isFirebaseConfigured || this.firestoreQuotaExceeded) return null;
+      if (!isFirebaseConfigured) return null;
       try {
         const cloudGame = await fetchMatchFromCloud(cleanId);
         if (cloudGame) {
@@ -1120,39 +1375,121 @@ class AutoSyncManager {
     mergeCloudTeams([remoteTeam]);
   }
 
-  // Offline queue helpers
-  private queueOfflineMutation(type: 'match' | 'team', id: string, data: any) {
+  // Offline & Cloud retry queue helpers
+  private queueOfflineMutation(
+    type: 'match' | 'team',
+    id: string,
+    data: any,
+    flags: { pendingServer?: boolean; pendingCloud?: boolean } = { pendingServer: true, pendingCloud: true }
+  ) {
     const queue = getOfflineQueue();
+    const existing = queue.find(item => item.type === type && item.id === id);
     const filtered = queue.filter(item => !(item.type === type && item.id === id));
-    filtered.push({ type, id, data, timestamp: Date.now() });
+    filtered.push({
+      type,
+      id,
+      data,
+      timestamp: Date.now(),
+      pendingServer: flags.pendingServer ?? existing?.pendingServer ?? true,
+      pendingCloud: flags.pendingCloud ?? existing?.pendingCloud ?? true,
+    });
     saveOfflineQueue(filtered);
   }
 
-  private async flushOfflineQueue(): Promise<void> {
+  public async flushOfflineQueue(): Promise<void> {
     const queue = getOfflineQueue();
-    if (queue.length === 0) return;
+    const pendingCloudIds = getPendingCloudMatchIdsList();
+    if (queue.length === 0 && pendingCloudIds.length === 0) return;
 
-    const matchesToSync: Game[] = [];
-    const teamsToSync: TeamProfile[] = [];
+    const allSaved = getSavedGamesFromStorage();
+    const savedMap = new Map(allSaved.map(g => [g.id, g]));
+
+    const serverMatchesToSync: Game[] = [];
+    const serverTeamsToSync: TeamProfile[] = [];
+    const cloudMatchesToSyncMap = new Map<string, Game>();
+    const cloudTeamsToSync: TeamProfile[] = [];
 
     queue.forEach(item => {
-      if (item.type === 'match') matchesToSync.push(item.data);
-      if (item.type === 'team') teamsToSync.push(item.data);
+      if (item.type === 'match' && item.data) {
+        const freshest = savedMap.get(item.id) || item.data;
+        if (item.pendingServer !== false) serverMatchesToSync.push(freshest);
+        if (item.pendingCloud !== false) cloudMatchesToSyncMap.set(item.id, freshest);
+      }
+      if (item.type === 'team' && item.data) {
+        if (item.pendingServer !== false) serverTeamsToSync.push(item.data);
+        if (item.pendingCloud !== false) cloudTeamsToSync.push(item.data);
+      }
     });
 
-    try {
-      const res = await fetch('/api/sync/bulk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ matches: matchesToSync, teams: teamsToSync }),
-      });
-
-      if (res.ok) {
-        saveOfflineQueue([]);
+    pendingCloudIds.forEach(id => {
+      const m = savedMap.get(id);
+      if (m && !cloudMatchesToSyncMap.has(id)) {
+        cloudMatchesToSyncMap.set(id, m);
       }
-    } catch {
-      // Still offline, will retry later
+    });
+
+    let serverSucceeded = serverMatchesToSync.length === 0 && serverTeamsToSync.length === 0;
+    if (!serverSucceeded) {
+      try {
+        const res = await fetch('/api/sync/bulk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ matches: serverMatchesToSync, teams: serverTeamsToSync }),
+        });
+        if (res.ok) {
+          serverSucceeded = true;
+        }
+      } catch {
+        serverSucceeded = false;
+      }
     }
+
+    const cloudMatchesToSync = Array.from(cloudMatchesToSyncMap.values());
+    const committedCloudIds = new Set<string>();
+    let cloudTeamsCommitted = cloudTeamsToSync.length === 0;
+
+    if (isFirebaseConfigured && (cloudMatchesToSync.length > 0 || cloudTeamsToSync.length > 0)) {
+      try {
+        const bulkRes = await syncBulkToCloud(cloudMatchesToSync, cloudTeamsToSync, { bypassQuotaCooldown: true });
+        (bulkRes.uploadedMatchIds || []).forEach(id => {
+          committedCloudIds.add(id);
+          markMatchCloudPending(id, false);
+        });
+        cloudTeamsCommitted = bulkRes.uploadedTeams >= cloudTeamsToSync.length;
+      } catch {
+        // Keep pending for next retry
+      }
+    } else if (!isFirebaseConfigured) {
+      cloudMatchesToSync.forEach(m => {
+        committedCloudIds.add(m.id);
+        markMatchCloudPending(m.id, false);
+      });
+      cloudTeamsCommitted = true;
+    }
+
+    // Retain only items that still have pending Server or pending Cloud sync
+    const remainingQueue: QueuedMutation[] = [];
+    queue.forEach(item => {
+      const stillNeedsServer = item.pendingServer !== false && !serverSucceeded;
+      const stillNeedsCloud =
+        item.pendingCloud !== false &&
+        isFirebaseConfigured &&
+        (item.type === 'match' ? !committedCloudIds.has(item.id) : !cloudTeamsCommitted);
+
+      if (stillNeedsServer || stillNeedsCloud) {
+        remainingQueue.push({
+          ...item,
+          pendingServer: stillNeedsServer,
+          pendingCloud: stillNeedsCloud,
+        });
+      }
+    });
+
+    saveOfflineQueue(remainingQueue);
+    this.notifyStatus({
+      pendingOfflineCount: remainingQueue.length,
+      pendingCloudCount: getPendingCloudMatchIdsList().length,
+    });
   }
 }
 

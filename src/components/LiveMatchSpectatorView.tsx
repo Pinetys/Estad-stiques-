@@ -114,13 +114,22 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
     return filteredEventsDesc.slice(0, visiblePlaysCount);
   }, [filteredEventsDesc, visiblePlaysCount]);
 
-  // Auto-track sync updates
+  // Track confirmed match update timestamp
   useEffect(() => {
-    const unsub = syncEngine.subscribeStatus(() => {
-      setLastSyncTime(new Date());
-    });
-    return () => unsub();
-  }, []);
+    setLastSyncTime(new Date());
+  }, [
+    safeEvents.length,
+    game.homeScore,
+    game.awayScore,
+    game.currentSecondsRemaining,
+    game.shotClockSeconds,
+    game.currentQuarter,
+    game.homeQuarterFouls,
+    game.awayQuarterFouls,
+    game.status,
+    game.isClockRunning,
+    game.updatedAt,
+  ]);
 
   // Dedicated active live polling for spectator follower mode (reliable even in final quarter, finished status or mobile sleep)
   useEffect(() => {
@@ -128,27 +137,34 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
       syncEngine.setWatchedMatchId(game.id);
     }
 
-    const pollUpdate = () => {
+    const pollUpdate = (forceCloud = false) => {
       if (game.id) {
-        syncEngine.checkWatchedMatchUpdate(game.id).catch(() => {});
+        syncEngine
+          .checkWatchedMatchUpdate(game.id, { forceCloud })
+          .then(updated => {
+            if (updated) {
+              setLastSyncTime(new Date());
+            }
+          })
+          .catch(() => {});
       }
     };
 
-    // Immediate poll check on mount or match change
-    pollUpdate();
+    // Immediate cloud + server check on mount or match change
+    pollUpdate(true);
 
     // Fast polling (2.5s) during active game / clock running, 5s when finished/paused so post-game edits are never missed
     const intervalTime = (game.isClockRunning || game.status === 'live') ? 2500 : 5000;
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible' && game.id) {
-        pollUpdate();
+        pollUpdate(false);
       }
     }, intervalTime);
 
-    // Immediate sync as soon as mobile wakes up or tab becomes visible again
+    // Immediate cloud + server sync as soon as mobile wakes up or tab becomes visible again
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && game.id) {
-        pollUpdate();
+        pollUpdate(true);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -159,15 +175,10 @@ export const LiveMatchSpectatorView: React.FC<LiveMatchSpectatorViewProps> = ({
     };
   }, [game.id, game.status, game.isClockRunning]);
 
-  // Update last sync time whenever game changes
-  useEffect(() => {
-    setLastSyncTime(new Date());
-  }, [safeEvents.length, game.homeScore, game.awayScore, game.currentSecondsRemaining, game.currentQuarter, game.updatedAt]);
-
   // Smooth display-only clock countdown while live clock is running (always snaps to synced authoritative seconds)
   useEffect(() => {
     setDisplaySeconds(game.currentSecondsRemaining ?? 600);
-  }, [game.currentSecondsRemaining, game.currentQuarter, game.status, game.updatedAt]);
+  }, [game.currentSecondsRemaining, game.currentQuarter, game.status, game.isClockRunning, game.updatedAt]);
 
   useEffect(() => {
     if (!game.isClockRunning || game.status !== 'live') return;

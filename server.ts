@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { BRAFA_SENIOR_TEAM, BRAFA_VS_TURO_SENIOR_GAME } from './src/data/brafaTuroSeniorMatch';
 
 interface ServerSyncDatabase {
@@ -162,57 +162,76 @@ function isIncomingMatchFresher(existing: any, incoming: any): boolean {
   return (incoming.currentSecondsRemaining ?? 600) < (existing.currentSecondsRemaining ?? 600);
 }
 
+function applyCloudTeamsToServerDb(cloudTeams: any[]): boolean {
+  let changed = false;
+  if (!Array.isArray(cloudTeams)) return false;
+  for (const t of cloudTeams) {
+    if (t && t.id) {
+      if (serverDb.deletedTeamIds && serverDb.deletedTeamIds.includes(t.id)) continue;
+      const existingTeam = serverDb.teams[t.id];
+      const tUpdated = t.updatedAt ? new Date(t.updatedAt).getTime() : 0;
+      const exTeamUpdated = existingTeam?.updatedAt ? new Date(existingTeam.updatedAt).getTime() : 0;
+      if (!existingTeam || tUpdated > exTeamUpdated) {
+        serverDb.teams[t.id] = t;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function applyCloudMatchesToServerDb(cloudMatches: any[]): { changed: boolean; updatedMatchIds: string[] } {
+  let changed = false;
+  const updatedMatchIds: string[] = [];
+  if (!Array.isArray(cloudMatches) || cloudMatches.length === 0) {
+    return { changed, updatedMatchIds };
+  }
+
+  for (const m of cloudMatches) {
+    if (!m || !m.id) continue;
+    if (serverDb.deletedMatchIds && serverDb.deletedMatchIds.includes(m.id)) continue;
+    const existing = serverDb.matches[m.id];
+    if (isIncomingMatchFresher(existing, m)) {
+      serverDb.matches[m.id] = m;
+      updatedMatchIds.push(m.id);
+      changed = true;
+      if (serverDb.activeMatch?.id === m.id) {
+        serverDb.activeMatch = m;
+      }
+    }
+  }
+
+  const sortedMatches = Object.values(serverDb.matches).sort((a: any, b: any) => {
+    const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : (a.date ? new Date(a.date).getTime() : 0);
+    const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : (b.date ? new Date(b.date).getTime() : 0);
+    return timeB - timeA;
+  });
+
+  const mostRecent = sortedMatches[0];
+  if (mostRecent && (mostRecent.status === 'live' || (mostRecent.events && mostRecent.events.length > 0))) {
+    if (!serverDb.activeMatch || serverDb.activeMatch.id !== mostRecent.id || isIncomingMatchFresher(serverDb.activeMatch, mostRecent)) {
+      serverDb.activeMatch = mostRecent;
+      changed = true;
+    }
+  }
+
+  return { changed, updatedMatchIds };
+}
+
 async function syncServerWithFirestore() {
   try {
     const { fetchAllMatchesFromCloud, fetchAllTeamsFromCloud } = await import('./src/lib/firebase');
-    const cloudMatches = await fetchAllMatchesFromCloud();
-    const cloudTeams = await fetchAllTeamsFromCloud();
+    const [cloudMatches, cloudTeams] = await Promise.all([
+      fetchAllMatchesFromCloud(),
+      fetchAllTeamsFromCloud(),
+    ]);
 
-    let changed = false;
-    const updatedMatchIds: string[] = [];
-    if (Array.isArray(cloudTeams)) {
-      for (const t of cloudTeams) {
-        if (t && t.id && !serverDb.teams[t.id]) {
-          serverDb.teams[t.id] = t;
-          changed = true;
-        }
-      }
-    }
+    const teamChanged = applyCloudTeamsToServerDb(cloudTeams);
+    const { changed: matchChanged, updatedMatchIds } = applyCloudMatchesToServerDb(cloudMatches);
 
-    if (Array.isArray(cloudMatches) && cloudMatches.length > 0) {
-      for (const m of cloudMatches) {
-        if (!m || !m.id) continue;
-        if (serverDb.deletedMatchIds && serverDb.deletedMatchIds.includes(m.id)) continue;
-        const existing = serverDb.matches[m.id];
-        if (isIncomingMatchFresher(existing, m)) {
-          serverDb.matches[m.id] = m;
-          updatedMatchIds.push(m.id);
-          changed = true;
-          if (serverDb.activeMatch?.id === m.id) {
-            serverDb.activeMatch = m;
-          }
-        }
-      }
-
-      // Check for most recent match to set or refresh activeMatch
-      const sortedMatches = Object.values(serverDb.matches).sort((a: any, b: any) => {
-        const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : (a.date ? new Date(a.date).getTime() : 0);
-        const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : (b.date ? new Date(b.date).getTime() : 0);
-        return timeB - timeA;
-      });
-
-      const mostRecent = sortedMatches[0];
-      if (mostRecent && (mostRecent.status === 'live' || (mostRecent.events && mostRecent.events.length > 0))) {
-        if (!serverDb.activeMatch || serverDb.activeMatch.id !== mostRecent.id || isIncomingMatchFresher(serverDb.activeMatch, mostRecent)) {
-          serverDb.activeMatch = mostRecent;
-          changed = true;
-        }
-      }
-    }
-
-    if (changed) {
+    if (teamChanged || matchChanged) {
       saveServerSyncDb();
-      console.log(`[Server] Synced with Cloud Firestore: ${Object.keys(serverDb.matches).length} matches total. Active match: ${serverDb.activeMatch?.id} (${serverDb.activeMatch?.homeTeamName} vs ${serverDb.activeMatch?.awayTeamName})`);
+      console.log(`[Server] Synced with Cloud Firestore: ${Object.keys(serverDb.matches).length} matches total. Active match: ${serverDb.activeMatch?.id}`);
       updatedMatchIds.forEach(id => {
         if (serverDb.matches[id]) {
           broadcastSync({ type: 'match_updated', data: serverDb.matches[id] });
@@ -222,6 +241,38 @@ async function syncServerWithFirestore() {
     }
   } catch (err) {
     console.warn('[Server] Note on Firestore background sync:', err);
+  }
+}
+
+async function startServerFirestoreRealtimeBridge() {
+  try {
+    const { subscribeToMatches, subscribeToTeams } = await import('./src/lib/firebase');
+    subscribeToMatches(cloudMatches => {
+      const { changed, updatedMatchIds } = applyCloudMatchesToServerDb(cloudMatches);
+      if (changed) {
+        saveServerSyncDb();
+        updatedMatchIds.forEach(id => {
+          if (serverDb.matches[id]) {
+            broadcastSync({ type: 'match_updated', data: serverDb.matches[id] });
+            if (serverDb.activeMatch?.id === id) {
+              broadcastSync({ type: 'active_match_updated', data: serverDb.matches[id] });
+            }
+          }
+        });
+      }
+    });
+    subscribeToTeams(cloudTeams => {
+      if (applyCloudTeamsToServerDb(cloudTeams)) {
+        saveServerSyncDb();
+        cloudTeams.forEach(t => {
+          if (t && t.id && serverDb.teams[t.id]) {
+            broadcastSync({ type: 'team_updated', data: serverDb.teams[t.id] });
+          }
+        });
+      }
+    });
+  } catch (err) {
+    console.warn('[Server] Could not attach Firestore realtime bridge:', err);
   }
 }
 
@@ -665,11 +716,10 @@ async function startServer() {
             }
             const existing = serverDb.matches[m.id];
             if (existing) {
-              const exEvCount = existing.events?.length || 0;
-              const inEvCount = m.events?.length || 0;
-              const exUpdated = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
-              const inUpdated = m.updatedAt ? new Date(m.updatedAt).getTime() : 0;
-              if (inUpdated > exUpdated || (inEvCount >= exEvCount && (!exUpdated || inUpdated >= exUpdated))) {
+              if (existing.status === 'finished' && m.status !== 'finished' && (existing.events?.length || 0) >= (m.events?.length || 0)) {
+                continue;
+              }
+              if (isIncomingMatchFresher(existing, m)) {
                 serverDb.matches[m.id] = { ...m, updatedAt: m.updatedAt || new Date().toISOString() };
               }
             } else {
@@ -935,14 +985,20 @@ async function startServer() {
         if (v.createdAt < cutoff) delete serverDb.transferCodes[k];
       }
 
-      // Reuse existing active transfer code for this same game.id if available, or generate a new one
+      // Reuse existing active transfer code for this same game.id if available,
+      // or derive a cross-origin deterministic suffix from game.id so PINs work across containers
       let code = Object.keys(serverDb.transferCodes).find(
         k => serverDb.transferCodes[k]?.game?.id === game.id
       );
       if (!code) {
-        const num = Math.floor(100 + Math.random() * 900);
-        const prefix = ['TAB', 'BSK', 'LIVE', 'ACTA', 'PLAY'][Math.floor(Math.random() * 5)];
-        code = `${prefix}-${num}`;
+        const cleanIdSuffix = String(game.id).replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase();
+        const candidateCode = cleanIdSuffix.length >= 3 ? `BSK-${cleanIdSuffix}` : '';
+        if (candidateCode && !serverDb.transferCodes[candidateCode]) {
+          code = candidateCode;
+        } else {
+          const num = Math.floor(1000 + Math.random() * 9000);
+          code = `BSK-${num}`;
+        }
       }
 
       const existing = serverDb.matches[game.id];
@@ -1300,6 +1356,156 @@ Revisa las estadísticas acumuladas en la biblioteca para planificar tus sesione
     }
   });
 
+  // Multimodal Acta Importer endpoint (PDF / Image / Photo of Official Match Sheet)
+  app.post('/api/import-acta', async (req, res) => {
+    try {
+      const { fileDataBase64, mimeType, fileName, targetTeamName, roster } = req.body || {};
+
+      if (!fileDataBase64 || typeof fileDataBase64 !== 'string') {
+        return res.status(400).json({ error: 'Falta el archivo PDF o imagen del acta en base64.' });
+      }
+
+      const normalizedMime = String(mimeType || '').toLowerCase().trim() || 'application/pdf';
+      const allowedMimes = new Set([
+        'application/pdf',
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif',
+      ]);
+      const effectiveMime = normalizedMime === 'image/jpg' ? 'image/jpeg' : normalizedMime;
+      if (!allowedMimes.has(effectiveMime)) {
+        return res.status(400).json({
+          error: `Formato no compatible (${normalizedMime}). Adjunta un archivo PDF o una imagen (JPG, PNG, WEBP).`,
+        });
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({
+          error: 'No hay clave GEMINI_API_KEY configurada en el servidor para analizar actas automáticamente. Verifica Settings > Secrets.',
+        });
+      }
+
+      const rosterContext = Array.isArray(roster) && roster.length > 0
+        ? roster.map((p: any) => `#${p.number} ${p.name}`).join(', ')
+        : 'Sin plantilla previa especificada';
+
+      const prompt = `Analiza cuidadosamente este acta oficial o hoja de estadísticas de baloncesto (archivo: ${fileName || 'acta'}) y extrae TODOS los datos del partido en formato JSON estricto.
+
+Contexto del equipo seleccionado por el entrenador:
+- Equipo objetivo (local/propio): ${targetTeamName || 'Por detectar en el acta'}
+- Plantilla habitual de jugadores: ${rosterContext}
+
+Instrucciones críticas de precisión:
+1. Detecta nombres de ambos equipos (homeTeamName = nuestro equipo o local, awayTeamName = equipo rival). Si el equipo "${targetTeamName || ''}" aparece como visitante en el acta oficial, mantén los datos de nuestros jugadores en "players" pero coloca correctamente nuestro marcador en "homeScore" y el del rival en "awayScore", o indica claramente quién es cada equipo para que el entrenador pueda verificarlo.
+2. Extrae la fecha en formato DD/MM/AAAA si aparece, la categoría y el resultado final (homeScore, awayScore) y los parciales de cada cuarto (quarterScores: Q1, Q2, Q3, Q4 y prórrogas si las hay).
+3. Extrae cada jugador de nuestro equipo con su dorsal ("number" entero), nombre ("name"), si fue titular ("starter"), minutos ("minutes" entero aproximado), puntos totales ("points"), tiros de 2 convertidos/intentados ("twoPointsMade", "twoPointsAttempted"), triples ("threePointsMade", "threePointsAttempted"), tiros libres ("freeThrowsMade", "freeThrowsAttempted"), rebotes ("offensiveRebounds", "defensiveRebounds", "totalRebounds"), asistencias ("assists"), robos ("steals"), pérdidas ("turnovers"), tapones ("blocks") y faltas personales ("fouls", 0-5).
+4. Si el acta solo muestra puntos totales, triples o faltas (como en actas federativas básicas) y no desglosa intentos/rebotes/asistencias, deja esos campos no mostrados en 0 y asegúrate de que "points" y "fouls" sean fieles al documento.
+5. Si algún nombre manuscrito es similar a un jugador de la plantilla (${rosterContext}), usa preferentemente el nombre de la plantilla manteniendo el dorsal correcto.
+6. En "confidenceNote", resume en 1 frase en español qué se detectó o si alguna cifra manuscrita podría requerir revisión visual.`;
+
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: effectiveMime,
+                data: fileDataBase64,
+              },
+            },
+            {
+              text: prompt,
+            },
+          ],
+        },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              homeTeamName: { type: Type.STRING, description: 'Nombre del equipo propio/local.' },
+              awayTeamName: { type: Type.STRING, description: 'Nombre del equipo rival.' },
+              date: { type: Type.STRING, description: 'Fecha del partido en DD/MM/AAAA.' },
+              category: { type: Type.STRING, description: 'Categoría de la competición.' },
+              location: { type: Type.STRING, description: 'Pabellón o localidad si figura.' },
+              homeScore: { type: Type.INTEGER, description: 'Puntos totales finales de nuestro equipo/local.' },
+              awayScore: { type: Type.INTEGER, description: 'Puntos totales finales del equipo rival.' },
+              notes: { type: Type.STRING, description: 'Notas del entrenador u observaciones del acta.' },
+              confidenceNote: { type: Type.STRING, description: 'Resumen breve en español sobre la lectura.' },
+              quarterScores: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    quarter: { type: Type.INTEGER },
+                    quarterLabel: { type: Type.STRING },
+                    home: { type: Type.INTEGER },
+                    away: { type: Type.INTEGER },
+                  },
+                },
+              },
+              players: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    number: { type: Type.INTEGER },
+                    name: { type: Type.STRING },
+                    starter: { type: Type.BOOLEAN },
+                    minutes: { type: Type.INTEGER },
+                    points: { type: Type.INTEGER },
+                    twoPointsMade: { type: Type.INTEGER },
+                    twoPointsAttempted: { type: Type.INTEGER },
+                    threePointsMade: { type: Type.INTEGER },
+                    threePointsAttempted: { type: Type.INTEGER },
+                    freeThrowsMade: { type: Type.INTEGER },
+                    freeThrowsAttempted: { type: Type.INTEGER },
+                    offensiveRebounds: { type: Type.INTEGER },
+                    defensiveRebounds: { type: Type.INTEGER },
+                    totalRebounds: { type: Type.INTEGER },
+                    assists: { type: Type.INTEGER },
+                    steals: { type: Type.INTEGER },
+                    turnovers: { type: Type.INTEGER },
+                    blocks: { type: Type.INTEGER },
+                    fouls: { type: Type.INTEGER },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const rawJsonText = (response.text ?? '').trim();
+      if (!rawJsonText) {
+        return res.status(502).json({
+          error: 'El analizador no devolvió contenido legible del acta. Prueba con una imagen más nítida o PDF original.',
+        });
+      }
+
+      const extractedActa = JSON.parse(rawJsonText);
+      res.json({
+        success: true,
+        extractedActa,
+        modelUsed: 'gemini-4-hydrogen',
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/import-acta:', err);
+      const status = err?.status === 403 || err?.status === 400 || err?.status === 429 ? err.status : 500;
+      let userMessage = err?.message || 'Error al analizar el acta con IA.';
+      if (status === 403 || userMessage.includes('API_KEY_INVALID') || userMessage.includes('PERMISSION_DENIED')) {
+        userMessage = 'Error de permisos o clave API de Gemini. Comprueba tu clave en Settings > Secrets.';
+      } else if (status === 429 || userMessage.includes('RESOURCE_EXHAUSTED')) {
+        userMessage = 'Cuota temporal de análisis alcanzada. Inténtalo de nuevo en unos instantes.';
+      }
+      res.status(status).json({ error: userMessage });
+    }
+  });
+
   // Vite middleware for development or static in production
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1317,9 +1523,14 @@ Revisa las estadísticas acumuladas en la biblioteca para planificar tus sesione
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`BasketStats Server running on http://0.0.0.0:${PORT}`);
-    // Sync with Cloud Firestore on boot and every 15s for rapid cross-container follower parity
-    syncServerWithFirestore();
-    setInterval(syncServerWithFirestore, 15000);
+    // Attach incremental Firestore listeners (reads only changed docs instead of polling entire collections every 15s)
+    startServerFirestoreRealtimeBridge();
+    // Infrequent 5-min safety reconciliation only when clients are connected
+    setInterval(() => {
+      if (sseClients.length > 0) {
+        syncServerWithFirestore();
+      }
+    }, 300000);
   });
 }
 

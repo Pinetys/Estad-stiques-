@@ -66,9 +66,12 @@ import {
   Send,
   FolderInput,
   Edit3,
+  FileText,
+  CheckCircle2,
 } from 'lucide-react';
 import { sendMatchToCoachPinety } from '../utils/pinetySync';
 import { MatchStatsCompletionModal } from './MatchStatsCompletionModal';
+import { ActaImportModal } from './ActaImportModal';
 
 interface MatchLibraryModalProps {
   currentGame: Game;
@@ -103,6 +106,15 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
   const [gameToReassign, setGameToReassign] = useState<Game | null>(null);
   const [reassignCategory, setReassignCategory] = useState<string>('');
   const [gameToCompleteStats, setGameToCompleteStats] = useState<Game | null>(null);
+  const [showActaImportModal, setShowActaImportModal] = useState<boolean>(false);
+  const [pendingCloudIds, setPendingCloudIds] = useState<Set<string>>(() => syncEngine.getPendingCloudMatchIds());
+  const [retryingCloudMatchId, setRetryingCloudMatchId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const refreshPending = () => setPendingCloudIds(syncEngine.getPendingCloudMatchIds());
+    window.addEventListener('basketstats-cloud-pending-updated', refreshPending);
+    return () => window.removeEventListener('basketstats-cloud-pending-updated', refreshPending);
+  }, []);
 
   // Unassigned games that don't belong to any registered team
   const unassignedGames = React.useMemo(() => {
@@ -777,6 +789,20 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
                     </button>
                   )}
 
+                  {/* Importar Acta PDF o Foto */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playSound('click', currentGame.settings.soundEnabled);
+                      setShowActaImportModal(true);
+                    }}
+                    className="p-1.5 px-2.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 rounded-lg flex items-center gap-1 font-black transition active:scale-95 shadow-sm"
+                    title="Subir un acta en PDF o foto del partido para importar las estadísticas a su equipo"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-slate-950" />
+                    <span>Importar Acta (PDF/Foto)</span>
+                  </button>
+
                   {/* Backup JSON */}
                   <button
                     onClick={handleExportJSON}
@@ -1140,6 +1166,34 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          {pendingCloudIds.has(game.id) ? (
+                            <button
+                              type="button"
+                              disabled={retryingCloudMatchId === game.id}
+                              onClick={async e => {
+                                e.stopPropagation();
+                                setRetryingCloudMatchId(game.id);
+                                await syncEngine.saveAndSyncMatchNow(game);
+                                setPendingCloudIds(syncEngine.getPendingCloudMatchIds());
+                                setRetryingCloudMatchId(null);
+                              }}
+                              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 text-amber-300 border border-amber-500/70 flex items-center gap-1 transition active:scale-95"
+                              title="Este partido aún está pendiente de subir a Firestore. Pulsa para subir ahora."
+                            >
+                              {retryingCloudMatchId === game.id ? (
+                                <RefreshCw className="w-2.5 h-2.5 animate-spin text-amber-400" />
+                              ) : (
+                                <AlertTriangle className="w-2.5 h-2.5 text-amber-400" />
+                              )}
+                              <span>{retryingCloudMatchId === game.id ? 'Subiendo...' : 'Pendiente Nube · Subir'}</span>
+                            </button>
+                          ) : game.status === 'finished' ? (
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 flex items-center gap-1">
+                              <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400" />
+                              <span>Nube</span>
+                            </span>
+                          ) : null}
+
                           <span
                             className={`text-[10px] font-mono font-extrabold px-2 py-0.5 rounded-full ${
                               isWin
@@ -1762,6 +1816,24 @@ export const MatchLibraryModal: React.FC<MatchLibraryModalProps> = ({
             setGameToCompleteStats(null);
           }}
           onClose={() => setGameToCompleteStats(null)}
+        />
+      )}
+
+      {/* Post-Match Acta PDF / Photo Importer */}
+      {showActaImportModal && (
+        <ActaImportModal
+          isOpen={showActaImportModal}
+          onClose={() => setShowActaImportModal(false)}
+          recordedTeams={recordedTeams && recordedTeams.length > 0 ? recordedTeams : getRegisteredTeams()}
+          defaultTeamId={selectedTeamFilter !== 'ALL' && selectedTeamFilter !== 'UNASSIGNED' ? selectedTeamFilter : activeTeamId}
+          onImported={(savedGame, allGames) => {
+            refreshLibrary(allGames);
+            setPendingCloudIds(syncEngine.getPendingCloudMatchIds());
+            onMatchesUpdated?.(allGames);
+            setShowActaImportModal(false);
+            setTrashToast(`¡Acta importada para ${savedGame.homeTeamName} (${savedGame.homeScore}-${savedGame.awayScore})!`);
+            setTimeout(() => setTrashToast(null), 5000);
+          }}
         />
       )}
     </div>

@@ -21,7 +21,12 @@ import {
   HelpCircle,
   Calendar,
   AlertCircle,
+  FileText,
+  CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react';
+import { ActaImportModal } from './ActaImportModal';
+import { syncEngine } from '../lib/syncEngine';
 
 interface TeamsHubViewProps {
   teams: TeamProfile[];
@@ -46,6 +51,7 @@ interface TeamsHubViewProps {
   onOpenTeamEditor: (team: TeamProfile | null) => void;
   onOpenTutorial?: () => void;
   onDeleteGame?: (deletedGameId: string) => void;
+  onMatchesUpdated?: (matches: Game[], teams?: TeamProfile[]) => void;
   cloudSyncStatus?: { status: 'connected' | 'syncing' | 'offline' | 'error'; lastSyncTime?: Date; errorMessage?: string };
   onForceCloudSync?: () => void;
   soundEnabled?: boolean;
@@ -69,6 +75,7 @@ export const TeamsHubView: React.FC<TeamsHubViewProps> = ({
   onOpenTeamEditor,
   onOpenTutorial,
   onDeleteGame,
+  onMatchesUpdated,
   cloudSyncStatus,
   onForceCloudSync,
   soundEnabled = true,
@@ -79,6 +86,16 @@ export const TeamsHubView: React.FC<TeamsHubViewProps> = ({
   const [teamToDelete, setTeamToDelete] = useState<TeamProfile | null>(null);
   const [matchToDelete, setMatchToDelete] = useState<Game | null>(null);
   const [errorNotification, setErrorNotification] = useState<string | null>(null);
+  const [showActaImportModal, setShowActaImportModal] = useState<boolean>(false);
+  const [actaDefaultTeamId, setActaDefaultTeamId] = useState<string | undefined>(undefined);
+  const [retryingCloudMatchId, setRetryingCloudMatchId] = useState<string | null>(null);
+  const [pendingCloudIds, setPendingCloudIds] = useState<Set<string>>(() => syncEngine.getPendingCloudMatchIds());
+
+  React.useEffect(() => {
+    const refreshPending = () => setPendingCloudIds(syncEngine.getPendingCloudMatchIds());
+    window.addEventListener('basketstats-cloud-pending-updated', refreshPending);
+    return () => window.removeEventListener('basketstats-cloud-pending-updated', refreshPending);
+  }, []);
 
   // Extract all distinct categories
   const availableCategories = useMemo(() => {
@@ -222,6 +239,21 @@ export const TeamsHubView: React.FC<TeamsHubViewProps> = ({
               <span>Pizarra Táctica</span>
             </button>
           )}
+
+          <button
+            id="hub-import-acta-btn"
+            type="button"
+            onClick={() => {
+              playSound('click', soundEnabled);
+              setActaDefaultTeamId(activeTeamId);
+              setShowActaImportModal(true);
+            }}
+            className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/50 text-xs font-bold flex items-center gap-1.5 shadow-sm transition active:scale-95"
+            title="Importar acta oficial de partido en PDF o Foto para subir estadísticas"
+          >
+            <FileText className="w-4 h-4 text-amber-400" />
+            <span>Importar Acta</span>
+          </button>
 
           <button
             id="hub-create-team-btn"
@@ -744,18 +776,34 @@ export const TeamsHubView: React.FC<TeamsHubViewProps> = ({
                       <span className="text-rose-400 font-bold">{losses}D</span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const team = selectedTeamForMatches;
-                        setSelectedTeamForMatches(null);
-                        onCreateMatchForTeam(team);
-                      }}
-                      className="px-3 py-1.5 rounded-xl bg-[#D4AF37] hover:bg-[#F5C542] text-[#0B1C3D] font-black text-xs flex items-center gap-1.5 transition active:scale-95 shadow-md"
-                    >
-                      <Play className="w-3 h-3 fill-[#0B1C3D]" />
-                      <span>Empezar Nuevo Partido</span>
-                    </button>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playSound('click', soundEnabled);
+                          setActaDefaultTeamId(selectedTeamForMatches.id);
+                          setShowActaImportModal(true);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/50 font-bold text-xs flex items-center gap-1.5 transition active:scale-95"
+                        title="Subir un acta en PDF o Foto para este equipo"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Importar Acta (PDF/Foto)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const team = selectedTeamForMatches;
+                          setSelectedTeamForMatches(null);
+                          onCreateMatchForTeam(team);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-[#D4AF37] hover:bg-[#F5C542] text-[#0B1C3D] font-black text-xs flex items-center gap-1.5 transition active:scale-95 shadow-md"
+                      >
+                        <Play className="w-3 h-3 fill-[#0B1C3D]" />
+                        <span>Empezar Nuevo Partido</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Matches List */}
@@ -827,6 +875,33 @@ export const TeamsHubView: React.FC<TeamsHubViewProps> = ({
                                 <span>Cuarto {match.currentQuarter}</span>
                                 <span>{match.events?.length || 0} acciones registradas</span>
                                 {match.category && <span>Categoría: {match.category}</span>}
+                                {pendingCloudIds.has(match.id) ? (
+                                  <button
+                                    type="button"
+                                    disabled={retryingCloudMatchId === match.id}
+                                    onClick={async e => {
+                                      e.stopPropagation();
+                                      setRetryingCloudMatchId(match.id);
+                                      await syncEngine.saveAndSyncMatchNow(match);
+                                      setPendingCloudIds(syncEngine.getPendingCloudMatchIds());
+                                      setRetryingCloudMatchId(null);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/90 hover:bg-amber-900 text-amber-300 border border-amber-500/60 font-bold text-[10px] transition active:scale-95"
+                                    title="Pendiente de confirmar subida a Firestore. Toca para reintentar ahora."
+                                  >
+                                    {retryingCloudMatchId === match.id ? (
+                                      <RefreshCw className="w-3 h-3 animate-spin text-amber-400" />
+                                    ) : (
+                                      <AlertTriangle className="w-3 h-3 text-amber-400" />
+                                    )}
+                                    <span>{retryingCloudMatchId === match.id ? 'Subiendo...' : 'Pendiente Nube · Subir'}</span>
+                                  </button>
+                                ) : isFinished ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 text-[10px] font-bold">
+                                    <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                    <span>En Nube</span>
+                                  </span>
+                                ) : null}
                               </div>
                             </div>
 
@@ -993,6 +1068,21 @@ export const TeamsHubView: React.FC<TeamsHubViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Import Official Acta Modal (PDF / Photo) */}
+      {showActaImportModal && (
+        <ActaImportModal
+          isOpen={showActaImportModal}
+          onClose={() => setShowActaImportModal(false)}
+          recordedTeams={teams}
+          defaultTeamId={actaDefaultTeamId || activeTeamId}
+          onImported={(_savedGame, allGames, allTeams) => {
+            onMatchesUpdated?.(allGames, allTeams);
+            setPendingCloudIds(syncEngine.getPendingCloudMatchIds());
+            setShowActaImportModal(false);
+          }}
+        />
       )}
     </div>
   );

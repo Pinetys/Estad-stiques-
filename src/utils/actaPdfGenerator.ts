@@ -9,6 +9,35 @@ export interface OfficialActaPdfOptions {
   coachNotes?: string;
 }
 
+function encodeUtf8ToBase64(str: string): string {
+  try {
+    const bytes = new TextEncoder().encode(str);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  } catch {
+    return btoa(unescape(encodeURIComponent(str)));
+  }
+}
+
+function buildEmbeddedActaKeywords(game: Game, coachNotesText: string): string {
+  try {
+    const compactPayload = {
+      ...game,
+      homeTeamLogo: game.homeTeamLogo && game.homeTeamLogo.length <= 200 ? game.homeTeamLogo : undefined,
+      awayTeamLogo: game.awayTeamLogo && game.awayTeamLogo.length <= 200 ? game.awayTeamLogo : undefined,
+      notes: coachNotesText || game.notes || '',
+      status: game.status || 'finished',
+    };
+    const b64 = encodeUtf8ToBase64(JSON.stringify(compactPayload));
+    return `BasketStats PRO Acta Oficial BSPRO_ACTA_V1:${b64}:END_BSPRO_ACTA`;
+  } catch {
+    return 'BasketStats PRO Acta Oficial';
+  }
+}
+
 /**
  * Generates an official, beautifully structured FIBA/FEB-compliant PDF match sheet (Acta Oficial)
  * using pure vector rendering in jsPDF for 100% reliable mobile downloading and sharing.
@@ -26,6 +55,15 @@ export function generateOfficialActaPdf(game: Game, options?: OfficialActaPdfOpt
     unit: 'mm',
     format: 'a4',
   });
+
+  try {
+    doc.setProperties({
+      title: `Acta Oficial - ${game.homeTeamName} vs ${game.awayTeamName}`,
+      subject: `BasketStats PRO ${game.date || ''}`,
+      creator: 'BasketStats Live',
+      keywords: buildEmbeddedActaKeywords(game, coachNotesText),
+    });
+  } catch {}
 
   const playerStatsList = game.players.map(p =>
     calculatePlayerStats(p, game.events)

@@ -270,6 +270,118 @@ function hydrateSavedGame(parsed: any): Game | null {
   };
 }
 
+function hasSpectatorMatchDiff(a: Game, b: Game): boolean {
+  if (
+    a.homeScore !== b.homeScore ||
+    a.awayScore !== b.awayScore ||
+    a.currentQuarter !== b.currentQuarter ||
+    a.status !== b.status ||
+    Boolean(a.isClockRunning) !== Boolean(b.isClockRunning) ||
+    Boolean(a.isShotClockRunning) !== Boolean(b.isShotClockRunning) ||
+    (a.currentSecondsRemaining ?? 0) !== (b.currentSecondsRemaining ?? 0) ||
+    (a.shotClockSeconds ?? 24) !== (b.shotClockSeconds ?? 24) ||
+    (a.homeQuarterFouls ?? 0) !== (b.homeQuarterFouls ?? 0) ||
+    (a.awayQuarterFouls ?? 0) !== (b.awayQuarterFouls ?? 0) ||
+    (a.homeTimeouts ?? 0) !== (b.homeTimeouts ?? 0) ||
+    (a.awayTimeouts ?? 0) !== (b.awayTimeouts ?? 0) ||
+    (a.homeTeamName || '') !== (b.homeTeamName || '') ||
+    (a.awayTeamName || '') !== (b.awayTeamName || '') ||
+    (a.notes || '') !== (b.notes || '')
+  ) {
+    return true;
+  }
+
+  const aEvents = a.events || [];
+  const bEvents = b.events || [];
+  if (aEvents.length !== bEvents.length) return true;
+  if (aEvents[0] && bEvents[0]) {
+    if (
+      aEvents[0].id !== bEvents[0].id ||
+      aEvents[0].actionType !== bEvents[0].actionType ||
+      (aEvents[0].pointsAdded || 0) !== (bEvents[0].pointsAdded || 0) ||
+      (aEvents[0].assistedByPlayerId || '') !== (bEvents[0].assistedByPlayerId || '') ||
+      (aEvents[0].shotLocation?.x ?? null) !== (bEvents[0].shotLocation?.x ?? null) ||
+      (aEvents[0].shotLocation?.y ?? null) !== (bEvents[0].shotLocation?.y ?? null)
+    ) {
+      return true;
+    }
+  }
+
+  const aPlayers = a.players || [];
+  const bPlayers = b.players || [];
+  if (aPlayers.length !== bPlayers.length) return true;
+  for (let i = 0; i < aPlayers.length; i++) {
+    const ap = aPlayers[i];
+    const bp = bPlayers.find(p => p.id === ap.id) || bPlayers[i];
+    if (
+      !bp ||
+      Boolean(ap.onCourt) !== Boolean(bp.onCourt) ||
+      (ap.foulsCount || 0) !== (bp.foulsCount || 0) ||
+      Boolean(ap.isFouledOut) !== Boolean(bp.isFouledOut) ||
+      (ap.minutesPlayedSeconds || 0) !== (bp.minutesPlayedSeconds || 0)
+    ) {
+      return true;
+    }
+  }
+
+  const aAway = a.awayPlayers || [];
+  const bAway = b.awayPlayers || [];
+  if (aAway.length !== bAway.length) return true;
+  for (let i = 0; i < aAway.length; i++) {
+    if (
+      aAway[i].number !== bAway[i]?.number ||
+      (aAway[i].name || '') !== (bAway[i]?.name || '') ||
+      (aAway[i].foulsCount || 0) !== (bAway[i]?.foulsCount || 0)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function shouldSpectatorAcceptUpdate(currentGame: Game, incomingGame: Game): boolean {
+  if (!incomingGame || !incomingGame.id) return false;
+  if (incomingGame.id.toLowerCase() !== (currentGame.id || '').toLowerCase()) {
+    return true;
+  }
+
+  const isCurrentBlank = !hasRecordedMatchActivity(currentGame) && currentGame.status === 'setup';
+  if (isCurrentBlank && hasRecordedMatchActivity(incomingGame)) {
+    return true;
+  }
+
+  if (!hasSpectatorMatchDiff(currentGame, incomingGame)) {
+    return false;
+  }
+
+  const remoteUpdated = incomingGame.updatedAt ? new Date(incomingGame.updatedAt).getTime() : 0;
+  const localUpdated = currentGame.updatedAt ? new Date(currentGame.updatedAt).getTime() : 0;
+
+  if (!remoteUpdated || !localUpdated || remoteUpdated >= localUpdated) {
+    return true;
+  }
+
+  // Protect against minor cross-device clock skew when incoming state shows clear match progression
+  const skewMs = localUpdated - remoteUpdated;
+  const incomingEvents = incomingGame.events?.length || 0;
+  const currentEvents = currentGame.events?.length || 0;
+  const incomingTotal = (incomingGame.homeScore || 0) + (incomingGame.awayScore || 0);
+  const currentTotal = (currentGame.homeScore || 0) + (currentGame.awayScore || 0);
+
+  if (incomingGame.status === 'finished' && currentGame.status !== 'finished') {
+    return true;
+  }
+  if (incomingEvents > currentEvents && (skewMs < 120000 || currentEvents === 0)) {
+    return true;
+  }
+  if (incomingEvents === currentEvents && incomingTotal > currentTotal && skewMs < 120000) {
+    return true;
+  }
+
+  return false;
+}
+
 export default function App() {
   const hadPersistedGameOnBootRef = useRef<boolean>(false);
 
@@ -379,7 +491,27 @@ export default function App() {
   const [isEditingFinishedGame, setIsEditingFinishedGame] = useState(false);
 
   // Device Role: 'recorder' (Anotador en pista) vs 'monitor' (Recepción / Live Board en PC) vs 'spectator' (Seguidor)
-  const [deviceRole, setDeviceRoleState] = useState<DeviceRole>(() => getDeviceRole());
+  const [deviceRole, setDeviceRoleState] = useState<DeviceRole>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const p = new URLSearchParams(window.location.search);
+        const mode = p.get('mode') || p.get('role');
+        if (
+          mode === 'spectator' ||
+          mode === 'monitor' ||
+          mode === 'live' ||
+          p.get('pair') ||
+          p.get('code') ||
+          p.get('match') ||
+          p.get('matchId') ||
+          p.get('id')
+        ) {
+          return 'spectator';
+        }
+      } catch {}
+    }
+    return getDeviceRole();
+  });
   const deviceRoleRef = useRef<DeviceRole>(deviceRole);
   useEffect(() => {
     deviceRoleRef.current = deviceRole;
@@ -581,10 +713,38 @@ export default function App() {
     status: 'syncing',
   });
   const [activeCloudMatchNotice, setActiveCloudMatchNotice] = useState<ActiveMatchMetadata | null>(null);
-  const [isSpectatorConnecting, setIsSpectatorConnecting] = useState(false);
+  const [watchedMatchId, setWatchedMatchIdState] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return p.get('match') || p.get('matchId') || p.get('id') || null;
+    } catch {
+      return null;
+    }
+  });
+  const [isSpectatorConnecting, setIsSpectatorConnecting] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const p = new URLSearchParams(window.location.search);
+      const mode = p.get('mode') || p.get('role');
+      return Boolean(
+        p.get('pair') ||
+          p.get('code') ||
+          p.get('match') ||
+          p.get('matchId') ||
+          p.get('id') ||
+          mode === 'spectator' ||
+          mode === 'monitor' ||
+          mode === 'live'
+      );
+    } catch {
+      return false;
+    }
+  });
   const [spectatorConnectionError, setSpectatorConnectionError] = useState<string | null>(null);
 
   const handleExitSpectator = useCallback(() => {
+    setWatchedMatchIdState(null);
     syncEngine.setWatchedMatchId(null);
     deviceRoleRef.current = 'recorder';
     setDeviceRoleState('recorder');
@@ -600,7 +760,8 @@ export default function App() {
       window.history.replaceState({}, '', `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`);
     } catch {}
     setActiveTab('teams');
-  }, []);
+    syncEngine.syncAll({ force: false }).catch(() => {});
+  }, [setActiveTab]);
 
   const handleConnectSpectator = useCallback(async (pairCode?: string | null, matchId?: string | null) => {
     setIsSpectatorConnecting(true);
@@ -609,6 +770,11 @@ export default function App() {
     const normalizedPair = pairCode?.trim() || null;
     const normalizedMatchId = matchId?.trim() || null;
     const isExplicitTarget = Boolean(normalizedPair || normalizedMatchId);
+
+    if (normalizedMatchId) {
+      setWatchedMatchIdState(normalizedMatchId);
+      syncEngine.setWatchedMatchId(normalizedMatchId);
+    }
 
     const applyLoadedGame = (candidate: any, source: string): boolean => {
       if (!candidate) return false;
@@ -620,6 +786,7 @@ export default function App() {
       }
 
       const validGame = validation.game;
+      syncEngine.notifyRealtimeMatchDelivery(validGame.id);
 
       // Protect current local game if user was recording another match
       setGame(prev => {
@@ -631,21 +798,23 @@ export default function App() {
       });
 
       // Persist loaded game locally only (spectator devices must never write back to cloud/server)
-      upsertLibraryMatchSyncOnly(validGame);
-      setLibraryGames(getSavedGamesFromStorage());
+      let isPreviewTab = false;
+      try {
+        isPreviewTab = new URLSearchParams(window.location.search).get('preview') === '1';
+      } catch {}
+      if (!isPreviewTab) {
+        upsertLibraryMatchSyncOnly(validGame);
+        setLibraryGames(getSavedGamesFromStorage());
+      }
 
-      // Set syncEngine active watched match ID for real-time background tracking
+      // Set reactive + syncEngine watched match ID for real-time single-document tracking
+      setWatchedMatchIdState(validGame.id);
       syncEngine.setWatchedMatchId(validGame.id);
 
       isRemoteSyncInProgressRef.current = true;
       deviceRoleRef.current = 'spectator';
       setDeviceRoleState('spectator');
-      try {
-        const urlParams = new URLSearchParams(window.location.search);
-        if (urlParams.get('preview') !== '1') {
-          persistDeviceRole('spectator');
-        }
-      } catch {
+      if (!isPreviewTab) {
         persistDeviceRole('spectator');
       }
       setActiveTab('live');
@@ -653,7 +822,7 @@ export default function App() {
       return true;
     };
 
-    // When QR provides both PIN and matchId (or either), query all remote sources and pick strictly freshest
+    // When QR provides both PIN and matchId (or either), query remote sources cleanly (fetchGameById already races server + Firestore)
     const candidates: Game[] = [];
     const collectValid = (raw: any, label: string) => {
       if (!raw) return;
@@ -669,9 +838,6 @@ export default function App() {
         : Promise.resolve(),
       normalizedMatchId
         ? syncEngine.fetchGameById(normalizedMatchId).then(g => collectValid(g, `ID: ${normalizedMatchId}`)).catch(() => {})
-        : Promise.resolve(),
-      normalizedMatchId
-        ? fetchMatchFromCloud(normalizedMatchId).then(g => collectValid(g, `Cloud: ${normalizedMatchId}`)).catch(() => {})
         : Promise.resolve(),
     ]);
 
@@ -722,12 +888,14 @@ export default function App() {
 
     setIsSpectatorConnecting(false);
     setSpectatorConnectionError('No se pudo encontrar ningún partido en directo. Introduce un código PIN o verifica la conexión.');
-  }, []);
+  }, [setActiveTab]);
 
   // Initialize and run the Unified Sync Engine (SSE streaming + server sync + firestore fallback)
   useEffect(() => {
     // 1. Start engine
     syncEngine.start();
+
+    let isBootSpectator = false;
 
     // Check URL parameters for instant pairing or monitor mode
     try {
@@ -738,6 +906,16 @@ export default function App() {
       const isPreview = params.get('preview') === '1';
       const storedRole = deviceRoleRef.current || getDeviceRole();
 
+      isBootSpectator = Boolean(
+        urlMode === 'spectator' ||
+          urlMode === 'monitor' ||
+          urlMode === 'live' ||
+          pairCode ||
+          matchId ||
+          storedRole === 'spectator' ||
+          storedRole === 'monitor'
+      );
+
       if (urlMode === 'spectator' || urlMode === 'monitor' || urlMode === 'live' || pairCode || matchId) {
         deviceRoleRef.current = 'spectator';
         setDeviceRoleState('spectator');
@@ -746,15 +924,7 @@ export default function App() {
         }
       }
 
-      if (
-        urlMode === 'spectator' ||
-        urlMode === 'monitor' ||
-        urlMode === 'live' ||
-        pairCode ||
-        matchId ||
-        storedRole === 'spectator' ||
-        storedRole === 'monitor'
-      ) {
+      if (isBootSpectator) {
         handleConnectSpectator(pairCode, matchId);
       }
     } catch (e) {
@@ -811,6 +981,7 @@ export default function App() {
             const remoteScore = (validRemote.homeScore || 0) + (validRemote.awayScore || 0);
             const shouldAcceptOnRecorder =
               (remoteEventsCount > localEventsCount && remoteUpdated > localUpdated) ||
+              (validRemote.status === 'finished' && currentGame.status !== 'finished' && remoteEventsCount >= localEventsCount && (!localUpdated || remoteUpdated >= localUpdated)) ||
               (localEventsCount === 0 && localScore === 0 && currentGame.status === 'setup' && remoteEventsCount > 0);
             if (!shouldAcceptOnRecorder) {
               return currentGame;
@@ -825,27 +996,19 @@ export default function App() {
             };
           }
 
-          // Spectators, monitors and watched devices: switch immediately if different matchId,
-          // otherwise accept only if incoming snapshot is strictly as fresh or fresher (never roll back!)
+          // Spectators, monitors and watched devices: accept via clock-skew-resilient diff check
           if (currentRole === 'spectator' || currentRole === 'monitor' || isWatchedMatch) {
-            if (validRemote.id?.toLowerCase() !== currentGame.id?.toLowerCase()) {
-              isRemoteSyncInProgressRef.current = true;
-              return validRemote;
+            syncEngine.notifyRealtimeMatchDelivery(validRemote.id);
+            if (currentRole === 'spectator' || currentRole === 'monitor') {
+              setIsSpectatorConnecting(false);
+              setSpectatorConnectionError(null);
+              setWatchedMatchIdState(prevId => prevId || validRemote.id);
             }
-            const freshest = resolveFreshestMatch(currentGame, validRemote);
-            if (
-              freshest !== currentGame ||
-              hasFoulsDiff ||
-              validRemote.isClockRunning !== currentGame.isClockRunning ||
-              (remoteUpdated >= localUpdated && (hasScoreDiff || hasQuarterDiff || hasStatusDiff || hasClockDiff || remoteEventsCount !== localEventsCount))
-            ) {
-              if (freshest === currentGame && remoteUpdated > 0 && localUpdated > 0 && remoteUpdated < localUpdated) {
-                return currentGame;
-              }
-              isRemoteSyncInProgressRef.current = true;
-              return freshest === validRemote ? validRemote : { ...currentGame, ...validRemote };
+            if (!shouldSpectatorAcceptUpdate(currentGame, validRemote)) {
+              return currentGame;
             }
-            return currentGame;
+            isRemoteSyncInProgressRef.current = true;
+            return validRemote;
           }
 
           if (
@@ -866,216 +1029,216 @@ export default function App() {
       });
     });
 
-    // 4. Listen to newly detected remote match sessions (e.g. tablet was recording yesterday or is live)
-    const unsubMatchDetected = syncEngine.onRemoteMatchDetected((remoteGame) => {
-      setLibraryGames(getSavedGamesFromStorage());
+    // 4. Listen to newly detected remote match sessions (recorder devices only)
+    const unsubMatchDetected = !isBootSpectator
+      ? syncEngine.onRemoteMatchDetected((remoteGame) => {
+          setLibraryGames(getSavedGamesFromStorage());
 
-      // Only auto-load a detected remote match if this device had NO persisted/configured game in progress
-      setGame(currentGame => {
-        const isBlankPlaceholder =
-          !hadPersistedGameOnBootRef.current &&
-          currentGame.events.length === 0 &&
-          currentGame.homeScore === 0 &&
-          currentGame.awayScore === 0 &&
-          !currentGame.isClockRunning &&
-          currentGame.status === 'setup' &&
-          (currentGame.awayTeamName === 'Equipo Rival' || !currentGame.awayTeamName);
+          // Only auto-load a detected remote match if this device had NO persisted/configured game in progress
+          setGame(currentGame => {
+            const isBlankPlaceholder =
+              !hadPersistedGameOnBootRef.current &&
+              currentGame.events.length === 0 &&
+              currentGame.homeScore === 0 &&
+              currentGame.awayScore === 0 &&
+              !currentGame.isClockRunning &&
+              currentGame.status === 'setup' &&
+              (currentGame.awayTeamName === 'Equipo Rival' || !currentGame.awayTeamName);
 
-        if (isBlankPlaceholder && (remoteGame.events?.length > 0 || remoteGame.homeScore > 0 || remoteGame.awayScore > 0)) {
-          isRemoteSyncInProgressRef.current = true;
-          return remoteGame;
-        }
-        return currentGame;
-      });
-
-      // Show notice banner if it's a different game with active content
-      setGame(currentGame => {
-        if (remoteGame.id !== currentGame.id && (remoteGame.events?.length > 0 || remoteGame.status === 'live')) {
-          setActiveCloudMatchNotice({
-            activeGameId: remoteGame.id,
-            homeTeamName: remoteGame.homeTeamName || 'Local',
-            awayTeamName: remoteGame.awayTeamName || 'Visitante',
-            homeScore: remoteGame.homeScore || 0,
-            awayScore: remoteGame.awayScore || 0,
-            currentQuarter: remoteGame.currentQuarter || 1,
-            currentSecondsRemaining: remoteGame.currentSecondsRemaining || 600,
-            status: remoteGame.status,
-            updatedAt: remoteGame.updatedAt || new Date().toISOString(),
-          });
-        }
-        return currentGame;
-      });
-    });
-
-    // 5. Cloud Firestore live subscription (instant push between tablet, PC and follower devices)
-    const unsubFirestoreMatches = subscribeToMatches(firestoreMatches => {
-      if (firestoreMatches && firestoreMatches.length > 0) {
-        mergeCloudMatches(firestoreMatches);
-        setLibraryGames(getSavedGamesFromStorage());
-
-        setGame(currentGame => {
-          const currentRole = deviceRoleRef.current || getDeviceRole();
-          const watchedId = syncEngine.getWatchedMatchId();
-          const matchInCloud = firestoreMatches.find(
-            m => m.id === currentGame.id ||
-                 m.id?.toLowerCase() === currentGame.id?.toLowerCase() ||
-                 (watchedId && (m.id === watchedId || m.id?.toLowerCase() === watchedId.toLowerCase()))
-          );
-
-          if (matchInCloud) {
-            const remoteUpdated = matchInCloud.updatedAt ? new Date(matchInCloud.updatedAt).getTime() : 0;
-            const localUpdated = currentGame.updatedAt ? new Date(currentGame.updatedAt).getTime() : 0;
-            const remoteEventsCount = matchInCloud.events?.length || 0;
-            const localEventsCount = currentGame.events?.length || 0;
-            const hasScoreDiff = matchInCloud.homeScore !== currentGame.homeScore || matchInCloud.awayScore !== currentGame.awayScore;
-            const hasQuarterDiff = matchInCloud.currentQuarter !== currentGame.currentQuarter;
-            const hasStatusDiff = matchInCloud.status !== currentGame.status;
-            const hasClockDiff = Math.abs((matchInCloud.currentSecondsRemaining ?? 0) - (currentGame.currentSecondsRemaining ?? 0)) > 1 || matchInCloud.isClockRunning !== currentGame.isClockRunning;
-            const hasFoulsDiff = matchInCloud.homeQuarterFouls !== currentGame.homeQuarterFouls || matchInCloud.awayQuarterFouls !== currentGame.awayQuarterFouls;
-
-            // On recorder device, NEVER downgrade or revert local active match on clock/tie/stale Firestore snapshots!
-            if (currentRole === 'recorder') {
-              if (localEventsCount > remoteEventsCount) {
-                return currentGame;
-              }
-              const localScore = (currentGame.homeScore || 0) + (currentGame.awayScore || 0);
-              const shouldAcceptOnRecorder =
-                (remoteEventsCount > localEventsCount && remoteUpdated > localUpdated) ||
-                (localEventsCount === 0 && localScore === 0 && currentGame.status === 'setup' && remoteEventsCount > 0);
-              if (!shouldAcceptOnRecorder) {
-                return currentGame;
-              }
+            if (isBlankPlaceholder && (remoteGame.events?.length > 0 || remoteGame.homeScore > 0 || remoteGame.awayScore > 0)) {
               isRemoteSyncInProgressRef.current = true;
-              return {
-                ...matchInCloud,
-                settings: {
-                  ...matchInCloud.settings,
-                  courtMode: Boolean(currentGame.settings?.courtMode || matchInCloud.settings?.courtMode),
-                },
-              };
+              return remoteGame;
+            }
+            return currentGame;
+          });
+
+          // Show notice banner if it's a different game with active content
+          setGame(currentGame => {
+            if (remoteGame.id !== currentGame.id && (remoteGame.events?.length > 0 || remoteGame.status === 'live')) {
+              setActiveCloudMatchNotice({
+                activeGameId: remoteGame.id,
+                homeTeamName: remoteGame.homeTeamName || 'Local',
+                awayTeamName: remoteGame.awayTeamName || 'Visitante',
+                homeScore: remoteGame.homeScore || 0,
+                awayScore: remoteGame.awayScore || 0,
+                currentQuarter: remoteGame.currentQuarter || 1,
+                currentSecondsRemaining: remoteGame.currentSecondsRemaining || 600,
+                status: remoteGame.status,
+                updatedAt: remoteGame.updatedAt || new Date().toISOString(),
+              });
+            }
+            return currentGame;
+          });
+        })
+      : () => {};
+
+    // 5. Cloud Firestore live subscription (recorder/coach devices only; spectators use single-doc subscribeToMatch)
+    const unsubFirestoreMatches = !isBootSpectator
+      ? subscribeToMatches(firestoreMatches => {
+          if (firestoreMatches && firestoreMatches.length > 0) {
+            mergeCloudMatches(firestoreMatches);
+            setLibraryGames(getSavedGamesFromStorage());
+
+            setGame(currentGame => {
+              const currentRole = deviceRoleRef.current || getDeviceRole();
+              const watchedId = syncEngine.getWatchedMatchId();
+              const matchInCloud = firestoreMatches.find(
+                m => m.id === currentGame.id ||
+                     m.id?.toLowerCase() === currentGame.id?.toLowerCase() ||
+                     (watchedId && (m.id === watchedId || m.id?.toLowerCase() === watchedId.toLowerCase()))
+              );
+
+              if (matchInCloud) {
+                const remoteUpdated = matchInCloud.updatedAt ? new Date(matchInCloud.updatedAt).getTime() : 0;
+                const localUpdated = currentGame.updatedAt ? new Date(currentGame.updatedAt).getTime() : 0;
+                const remoteEventsCount = matchInCloud.events?.length || 0;
+                const localEventsCount = currentGame.events?.length || 0;
+                const hasScoreDiff = matchInCloud.homeScore !== currentGame.homeScore || matchInCloud.awayScore !== currentGame.awayScore;
+                const hasQuarterDiff = matchInCloud.currentQuarter !== currentGame.currentQuarter;
+                const hasStatusDiff = matchInCloud.status !== currentGame.status;
+                const hasClockDiff = Math.abs((matchInCloud.currentSecondsRemaining ?? 0) - (currentGame.currentSecondsRemaining ?? 0)) > 1 || matchInCloud.isClockRunning !== currentGame.isClockRunning;
+                const hasFoulsDiff = matchInCloud.homeQuarterFouls !== currentGame.homeQuarterFouls || matchInCloud.awayQuarterFouls !== currentGame.awayQuarterFouls;
+
+                // On recorder device, NEVER downgrade or revert local active match on clock/tie/stale Firestore snapshots!
+                if (currentRole === 'recorder') {
+                  if (localEventsCount > remoteEventsCount) {
+                    return currentGame;
+                  }
+                  const localScore = (currentGame.homeScore || 0) + (currentGame.awayScore || 0);
+                  const shouldAcceptOnRecorder =
+                    (remoteEventsCount > localEventsCount && remoteUpdated > localUpdated) ||
+                    (matchInCloud.status === 'finished' && currentGame.status !== 'finished' && remoteEventsCount >= localEventsCount && (!localUpdated || remoteUpdated >= localUpdated)) ||
+                    (localEventsCount === 0 && localScore === 0 && currentGame.status === 'setup' && remoteEventsCount > 0);
+                  if (!shouldAcceptOnRecorder) {
+                    return currentGame;
+                  }
+                  isRemoteSyncInProgressRef.current = true;
+                  return {
+                    ...matchInCloud,
+                    settings: {
+                      ...matchInCloud.settings,
+                      courtMode: Boolean(currentGame.settings?.courtMode || matchInCloud.settings?.courtMode),
+                    },
+                  };
+                }
+
+                if (currentRole === 'spectator' || currentRole === 'monitor') {
+                  if (!shouldSpectatorAcceptUpdate(currentGame, matchInCloud)) {
+                    return currentGame;
+                  }
+                  isRemoteSyncInProgressRef.current = true;
+                  return matchInCloud;
+                }
+
+                if (
+                  remoteEventsCount > localEventsCount ||
+                  hasScoreDiff ||
+                  hasQuarterDiff ||
+                  hasStatusDiff ||
+                  hasClockDiff ||
+                  hasFoulsDiff ||
+                  remoteUpdated >= localUpdated ||
+                  localEventsCount === 0
+                ) {
+                  isRemoteSyncInProgressRef.current = true;
+                  return matchInCloud;
+                }
+              }
+              return currentGame;
+            });
+          }
+        })
+      : () => {};
+
+    // 6. Cloud Firestore active match metadata subscription (coach/recorder banner only)
+    const unsubActiveMeta = !isBootSpectator
+      ? subscribeToActiveMatchMetadata(meta => {
+          if (meta && meta.activeGameId) {
+            setActiveCloudMatchNotice(meta);
+          }
+        })
+      : () => {};
+
+    // Initial full sync fetch (skip on QR spectators so they never load or swap unrelated matches)
+    if (!isBootSpectator) {
+      syncEngine.syncAll({ force: true }).then(res => {
+        const currentTeams = res.teams.length > 0 ? res.teams : getRegisteredTeams();
+        if (res.teams.length > 0) setTeams(res.teams);
+
+        if (res.matches.length > 0) {
+          // Merge cloud/server matches into local storage so they are persisted on tablet
+          const merged = mergeCloudMatches(res.matches);
+          const { sanitized } = sanitizeAndIsolateLibraryGames(merged, currentTeams);
+          saveGamesToStorage(sanitized);
+          setLibraryGames(sanitized);
+
+          setGame(currentGame => {
+            const watchedId = syncEngine.getWatchedMatchId();
+            if (watchedId && currentGame.id === watchedId) {
+              return currentGame;
+            }
+            if (deviceRoleRef.current === 'spectator' || deviceRoleRef.current === 'monitor') {
+              return currentGame;
             }
 
-            if (currentRole === 'spectator' || currentRole === 'monitor') {
-              if (matchInCloud.id?.toLowerCase() !== currentGame.id?.toLowerCase()) {
-                isRemoteSyncInProgressRef.current = true;
-                return matchInCloud;
-              }
-              const freshest = resolveFreshestMatch(currentGame, matchInCloud);
-              if (freshest !== currentGame) {
-                isRemoteSyncInProgressRef.current = true;
-                return freshest;
-              }
-              if (
-                remoteUpdated >= localUpdated &&
-                (hasScoreDiff || hasQuarterDiff || hasStatusDiff || hasClockDiff || hasFoulsDiff || remoteEventsCount !== localEventsCount)
-              ) {
-                isRemoteSyncInProgressRef.current = true;
-                return matchInCloud;
+            // If this device had an active persisted match in STORAGE_KEY, NEVER swap it to a different match!
+            // Only upgrade THIS SAME match ID if cloud/server has strictly fresher/more complete state.
+            if (hadPersistedGameOnBootRef.current) {
+              const sameIdUpdate = sanitized.find(m => m.id === currentGame.id);
+              if (sameIdUpdate) {
+                const best = resolveFreshestMatch(currentGame, sameIdUpdate);
+                if (best === sameIdUpdate) {
+                  isRemoteSyncInProgressRef.current = true;
+                  return {
+                    ...sameIdUpdate,
+                    isClockRunning: false,
+                    isShotClockRunning: false,
+                    settings: {
+                      ...sameIdUpdate.settings,
+                      courtMode: Boolean(currentGame.settings?.courtMode || sameIdUpdate.settings?.courtMode),
+                    },
+                  };
+                }
               }
               return currentGame;
             }
 
-            if (
-              remoteEventsCount > localEventsCount ||
-              hasScoreDiff ||
-              hasQuarterDiff ||
-              hasStatusDiff ||
-              hasClockDiff ||
-              hasFoulsDiff ||
-              remoteUpdated >= localUpdated ||
-              localEventsCount === 0
-            ) {
-              isRemoteSyncInProgressRef.current = true;
-              return matchInCloud;
-            }
-          }
-          return currentGame;
-        });
-      }
-    });
+            const isBlankBoot =
+              (currentGame.events?.length === 0 || !currentGame.events) &&
+              (currentGame.homeScore || 0) === 0 &&
+              (currentGame.awayScore || 0) === 0 &&
+              !currentGame.isClockRunning &&
+              (currentGame.awayTeamName === 'Equipo Rival' || !currentGame.awayTeamName);
 
-    // 6. Cloud Firestore active match metadata subscription
-    const unsubActiveMeta = subscribeToActiveMatchMetadata(meta => {
-      if (meta && meta.activeGameId) {
-        setActiveCloudMatchNotice(meta);
-      }
-    });
-
-    // Initial sync fetch
-    syncEngine.syncAll({ force: true }).then(res => {
-      const currentTeams = res.teams.length > 0 ? res.teams : getRegisteredTeams();
-      if (res.teams.length > 0) setTeams(res.teams);
-
-      if (res.matches.length > 0) {
-        // Merge cloud/server matches into local storage so they are persisted on tablet
-        const merged = mergeCloudMatches(res.matches);
-        const { sanitized } = sanitizeAndIsolateLibraryGames(merged, currentTeams);
-        saveGamesToStorage(sanitized);
-        setLibraryGames(sanitized);
-
-        setGame(currentGame => {
-          const watchedId = syncEngine.getWatchedMatchId();
-          if (watchedId && currentGame.id === watchedId) {
-            return currentGame;
-          }
-
-          // If this device had an active persisted match in STORAGE_KEY, NEVER swap it to a different match!
-          // Only upgrade THIS SAME match ID if cloud/server has strictly fresher/more complete state.
-          if (hadPersistedGameOnBootRef.current) {
-            const sameIdUpdate = sanitized.find(m => m.id === currentGame.id);
-            if (sameIdUpdate) {
-              const best = resolveFreshestMatch(currentGame, sameIdUpdate);
-              if (best === sameIdUpdate) {
+            if (isBlankBoot) {
+              const candidate =
+                (res.activeMatch && (res.activeMatch.events?.length > 0 || res.activeMatch.homeScore > 0 || res.activeMatch.awayScore > 0) ? res.activeMatch : null) ||
+                sanitized.find(m => m.status === 'live' && (m.events?.length > 0 || m.homeScore > 0)) ||
+                sanitized.find(m => m.events && m.events.length > 0);
+              if (candidate) {
                 isRemoteSyncInProgressRef.current = true;
-                return {
-                  ...sameIdUpdate,
-                  isClockRunning: false,
-                  isShotClockRunning: false,
-                  settings: {
-                    ...sameIdUpdate.settings,
-                    courtMode: Boolean(currentGame.settings?.courtMode || sameIdUpdate.settings?.courtMode),
-                  },
-                };
+                if (candidate.teamId) {
+                  setActiveTeamId(candidate.teamId);
+                  setActiveTeamIdState(candidate.teamId);
+                }
+                return candidate;
               }
             }
             return currentGame;
-          }
-
-          const isBlankBoot =
-            (currentGame.events?.length === 0 || !currentGame.events) &&
-            (currentGame.homeScore || 0) === 0 &&
-            (currentGame.awayScore || 0) === 0 &&
-            !currentGame.isClockRunning &&
-            (currentGame.awayTeamName === 'Equipo Rival' || !currentGame.awayTeamName);
-
-          if (isBlankBoot) {
-            const candidate =
-              (res.activeMatch && (res.activeMatch.events?.length > 0 || res.activeMatch.homeScore > 0 || res.activeMatch.awayScore > 0) ? res.activeMatch : null) ||
-              sanitized.find(m => m.status === 'live' && (m.events?.length > 0 || m.homeScore > 0)) ||
-              sanitized.find(m => m.events && m.events.length > 0);
-            if (candidate) {
-              isRemoteSyncInProgressRef.current = true;
-              if (candidate.teamId) {
-                setActiveTeamId(candidate.teamId);
-                setActiveTeamIdState(candidate.teamId);
-              }
-              return candidate;
+          });
+        } else {
+          // Sanitize any previously contaminated matches in storage
+          const currentMatches = getSavedGamesFromStorage();
+          if (currentMatches.length > 0 && currentTeams.length > 0) {
+            const { sanitized, changed } = sanitizeAndIsolateLibraryGames(currentMatches, currentTeams);
+            if (changed) {
+              saveGamesToStorage(sanitized);
             }
+            setLibraryGames(sanitized);
           }
-          return currentGame;
-        });
-      } else {
-        // Sanitize any previously contaminated matches in storage
-        const currentMatches = getSavedGamesFromStorage();
-        if (currentMatches.length > 0 && currentTeams.length > 0) {
-          const { sanitized, changed } = sanitizeAndIsolateLibraryGames(currentMatches, currentTeams);
-          if (changed) {
-            saveGamesToStorage(sanitized);
-          }
-          setLibraryGames(sanitized);
         }
-      }
-    }).catch(() => {});
+      }).catch(() => {});
+    }
 
     return () => {
       unsubStatus();
@@ -1089,7 +1252,7 @@ export default function App() {
   // Dedicated single-document Firestore real-time subscription when in spectator/monitor mode
   // Guarantees sub-second live updates across cross-origin domains (ais-dev <-> ais-pre)
   const watchedSpectatorGameId = (deviceRole === 'spectator' || deviceRole === 'monitor')
-    ? (syncEngine.getWatchedMatchId() || game.id)
+    ? (watchedMatchId || syncEngine.getWatchedMatchId() || game.id)
     : null;
 
   useEffect(() => {
@@ -1103,37 +1266,25 @@ export default function App() {
       if (!val.isValid || !val.game) return;
       const validCloud = val.game;
 
-      upsertLibraryMatchSyncOnly(validCloud);
-      setLibraryGames(getSavedGamesFromStorage());
+      syncEngine.notifyRealtimeMatchDelivery(validCloud.id);
+      setIsSpectatorConnecting(false);
+      setSpectatorConnectionError(null);
+
+      let isPreviewTab = false;
+      try {
+        isPreviewTab = new URLSearchParams(window.location.search).get('preview') === '1';
+      } catch {}
+      if (!isPreviewTab) {
+        upsertLibraryMatchSyncOnly(validCloud);
+        setLibraryGames(getSavedGamesFromStorage());
+      }
 
       setGame(currentGame => {
-        if (validCloud.id?.toLowerCase() !== currentGame.id?.toLowerCase()) {
-          isRemoteSyncInProgressRef.current = true;
-          return validCloud;
+        if (!shouldSpectatorAcceptUpdate(currentGame, validCloud)) {
+          return currentGame;
         }
-        const freshest = resolveFreshestMatch(currentGame, validCloud);
-        if (freshest !== currentGame) {
-          isRemoteSyncInProgressRef.current = true;
-          return freshest;
-        }
-        const remoteUpdated = validCloud.updatedAt ? new Date(validCloud.updatedAt).getTime() : 0;
-        const localUpdated = currentGame.updatedAt ? new Date(currentGame.updatedAt).getTime() : 0;
-        const hasDiff =
-          validCloud.homeScore !== currentGame.homeScore ||
-          validCloud.awayScore !== currentGame.awayScore ||
-          validCloud.currentQuarter !== currentGame.currentQuarter ||
-          validCloud.status !== currentGame.status ||
-          validCloud.isClockRunning !== currentGame.isClockRunning ||
-          Math.abs((validCloud.currentSecondsRemaining ?? 0) - (currentGame.currentSecondsRemaining ?? 0)) > 0 ||
-          validCloud.homeQuarterFouls !== currentGame.homeQuarterFouls ||
-          validCloud.awayQuarterFouls !== currentGame.awayQuarterFouls ||
-          (validCloud.events?.length || 0) !== (currentGame.events?.length || 0);
-
-        if (hasDiff && remoteUpdated >= localUpdated) {
-          isRemoteSyncInProgressRef.current = true;
-          return validCloud;
-        }
-        return currentGame;
+        isRemoteSyncInProgressRef.current = true;
+        return validCloud;
       });
     });
 
@@ -1150,21 +1301,25 @@ export default function App() {
     }, 10000);
 
     try {
-      // 1. Push any local matches to server
+      // 1. Flush any pending cloud/offline mutations first
+      await syncEngine.flushOfflineQueue();
+      // 2. Push any local matches to server & Firestore
       await syncEngine.pushAllLocalDataToServer();
-      // 2. Full bidirectional sync
+      // 3. Full bidirectional sync
       const res = await syncEngine.syncAll({ force: true });
       if (res.teams && res.teams.length > 0) setTeams(res.teams);
       if (res.matches && res.matches.length > 0) setLibraryGames(res.matches);
 
-      // 3. Sync current game
-      if (game && game.id && (game.status === 'live' || game.events.length > 0)) {
-        syncEngine.saveAndSyncMatch(game, { immediate: true });
+      // 4. Sync current game
+      if (game && game.id && (game.status === 'live' || game.status === 'finished' || game.events.length > 0)) {
+        await syncEngine.saveAndSyncMatchNow(game);
       }
 
+      const pendingCount = syncEngine.getPendingCloudMatchIds().size;
       setCloudSyncState({
-        status: 'connected',
+        status: pendingCount > 0 ? 'error' : 'connected',
         lastSyncTime: new Date(),
+        errorMessage: pendingCount > 0 ? `${pendingCount} partido(s) pendientes de confirmar subida a Firestore` : undefined,
       });
       playSound('score', game.settings.soundEnabled);
       triggerHaptic('medium', game.settings.vibrationEnabled);
@@ -1287,6 +1442,7 @@ export default function App() {
       shotClockSeconds: 24,
       isShotClockRunning: true,
       status: prev.status === 'setup' ? 'live' : prev.status,
+      updatedAt: new Date().toISOString(),
     }));
   };
 
@@ -1343,6 +1499,23 @@ export default function App() {
   useEffect(() => {
     try {
       const now = Date.now();
+      const currentRole = deviceRoleRef.current || deviceRole;
+      const isObserverRole = currentRole === 'spectator' || currentRole === 'monitor';
+      const hasPersistableMatchData = hasRecordedMatchActivity(game);
+
+      // Spectators/monitors are pure observers: NEVER push back to cloud/server, even when receiving remote updates!
+      if (isObserverRole) {
+        isRemoteSyncInProgressRef.current = false;
+        let isPreviewTab = false;
+        try {
+          isPreviewTab = new URLSearchParams(window.location.search).get('preview') === '1';
+        } catch {}
+        if (!isPreviewTab && hasPersistableMatchData) {
+          upsertLibraryMatchSyncOnly(game);
+          setLibraryGames(getSavedGamesFromStorage());
+        }
+        return;
+      }
 
       // Structural fingerprint: baskets, fouls, events, assists, shot location, rival roster,
       // quarter changes, timeouts, substitutions, clock stop/start, paused clock & minutes, courtMode, names
@@ -1350,7 +1523,7 @@ export default function App() {
       const lastEvent = game.events?.[0];
       const lastEventId = lastEvent?.id || '';
       const lastEventDetail = lastEvent
-        ? `${lastEvent.assistedByPlayerId || ''}:${lastEvent.shotLocation ? `${lastEvent.shotLocation.x},${lastEvent.shotLocation.y}` : ''}`
+        ? `${lastEvent.actionType}:${lastEvent.pointsAdded || 0}:${lastEvent.assistedByPlayerId || ''}:${lastEvent.shotLocation ? `${lastEvent.shotLocation.x},${lastEvent.shotLocation.y}` : ''}`
         : '';
       const awayPlayersSig = (game.awayPlayers || []).map(p => `${p.id}:${p.number}:${p.name}`).join(',');
       const pausedClockAndMinsSig = !game.isClockRunning
@@ -1366,12 +1539,10 @@ export default function App() {
       localStorage.setItem(STORAGE_KEY, serialized);
       localStorage.setItem(CURRENT_GAME_BACKUP_KEY, serialized);
 
-      const hasPersistableMatchData = hasRecordedMatchActivity(game);
-
       if (isRemoteSyncInProgressRef.current) {
         isRemoteSyncInProgressRef.current = false;
         if (hasPersistableMatchData) {
-          saveOrUpdateGameInLibrary(game);
+          upsertLibraryMatchSyncOnly(game);
           setLibraryGames(getSavedGamesFromStorage());
         }
         return;
@@ -1379,13 +1550,6 @@ export default function App() {
 
       // Responsive clock sync for spectator/table screens (2.5s)
       const isPeriodicClockBroadcastDue = game.isClockRunning && (now - lastClockCloudBroadcastRef.current > 2500);
-
-      // Only recorder devices should broadcast live match updates to cloud/server;
-      // spectator/monitor devices are pure observers and must not push back to avoid race conditions.
-      const currentRole = deviceRoleRef.current || deviceRole;
-      if (currentRole === 'spectator' || currentRole === 'monitor') {
-        return;
-      }
 
       if (hasStructuralChange) {
         lastStructuralSignatureRef.current = currentSignature;
@@ -1436,25 +1600,9 @@ export default function App() {
         console.log('[AutoSync] Partido finalizado detectado ("live" -> "finished"). Sincronizando con Firestore y la nube...', finalizedMatch.id);
 
         // 1. Guardar de forma permanente en la biblioteca local y actualizar el equipo
+        // (saveOrUpdateGameInLibrary ya invoca syncEngine.saveAndSyncMatch con immediate: true y Coach Pinety)
         saveOrUpdateGameInLibrary(finalizedMatch);
         setLibraryGames(getSavedGamesFromStorage());
-
-        // 2. Subir directamente a Cloud Firestore
-        syncMatchToCloud(finalizedMatch).catch(err => {
-          console.warn('[AutoSync] Fallback de subida directa a Firestore:', err);
-        });
-
-        // 3. Sincronizar con el Servidor Autónomo BasketStats y emitir a todos los clientes conectados
-        syncEngine.saveAndSyncMatch(finalizedMatch, { immediate: true });
-
-        // 4. Petición POST directa redundante al backend
-        try {
-          fetch('/api/sync/match', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ match: finalizedMatch }),
-          }).catch(() => {});
-        } catch {}
       }
     } else if (game.status === 'live') {
       // Si se reanuda el partido, permitir que el siguiente cierre vuelva a auto-sincronizar
@@ -1473,6 +1621,7 @@ export default function App() {
         return {
           ...prev,
           players: ensureFivePlayersOnCourt(prev.players, prev.settings?.foulOutLimit || 5),
+          updatedAt: new Date().toISOString(),
         };
       });
     }
@@ -1501,6 +1650,7 @@ export default function App() {
           homeTeamName: targetTeam.name,
           homeTeamLogo: targetTeam.logo,
           homeTeamColor: targetTeam.primaryColor || prev.homeTeamColor,
+          updatedAt: new Date().toISOString(),
         };
       }
 
@@ -2791,10 +2941,10 @@ export default function App() {
           handleConnectSpectator(code, null);
         }}
         onRefresh={async () => {
-          if (game.id) {
-            await syncEngine.checkWatchedMatchUpdate(game.id);
+          const targetId = watchedMatchId || game.id;
+          if (targetId) {
+            await syncEngine.checkWatchedMatchUpdate(targetId, { forceCloud: true });
           }
-          await syncEngine.syncAll({ force: false }).catch(console.error);
         }}
       />
     );
@@ -3442,6 +3592,7 @@ export default function App() {
                             onClick={() => {
                               setGame(prev => ({
                                 ...prev,
+                                updatedAt: new Date().toISOString(),
                                 settings: {
                                   ...prev.settings,
                                   soundEnabled: !prev.settings.soundEnabled,
@@ -3627,6 +3778,10 @@ export default function App() {
                 onSaveTeam={handleSaveTeam}
                 onDeleteTeam={handleDeleteTeam}
                 onDeleteGame={handleDeleteMatchEverywhere}
+                onMatchesUpdated={(updatedMatches, updatedTeams) => {
+                  setLibraryGames(updatedMatches);
+                  if (updatedTeams && updatedTeams.length > 0) setTeams(updatedTeams);
+                }}
                 onCreateMatchForTeam={team => {
                   setPendingNewGameTeamId(team.id);
                   setShowNewGameModal(true);
@@ -4168,6 +4323,7 @@ export default function App() {
         deviceRole={deviceRole}
         onChangeDeviceRole={setDeviceRoleState}
         initialTab={syncPairingInitialTab}
+        recordedTeams={teams}
         onImportCompleted={(updatedMatches, updatedTeams) => {
           setLibraryGames(updatedMatches);
           setTeams(updatedTeams);

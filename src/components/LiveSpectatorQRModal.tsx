@@ -40,7 +40,7 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [syncBadge, setSyncBadge] = useState<{ cloudOk: boolean; serverOk: boolean; time: string } | null>(null);
+  const [syncBadge, setSyncBadge] = useState<{ cloudOk: boolean; serverOk: boolean; time: string; errorMessage?: string } | null>(null);
   const [isSyncingNow, setIsSyncingNow] = useState(false);
 
   useEffect(() => {
@@ -56,7 +56,7 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
     const timer = setTimeout(async () => {
       try {
         const res = await syncEngine.saveAndSyncMatchNow(game);
-        if (!cancelled && (res.cloudOk || res.serverOk)) {
+        if (!cancelled) {
           setSyncBadge({
             ...res,
             time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
@@ -76,6 +76,11 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
     game.currentQuarter,
     game.status,
     game.isClockRunning,
+    !game.isClockRunning ? game.currentSecondsRemaining : null,
+    game.homeQuarterFouls,
+    game.awayQuarterFouls,
+    game.homeTimeouts,
+    game.awayTimeouts,
     game.events?.length,
   ]);
 
@@ -87,15 +92,13 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
       // 1. Immediately push current match state to BOTH Server and Cloud Firestore before/while generating QR
       const syncPromise = syncEngine.saveAndSyncMatchNow(game);
 
-      // 2. Generate or retrieve 6-character match transfer code
+      // 2. Generate or retrieve deterministic match transfer code matching server fallback
       let code = '';
       try {
         code = await syncEngine.generateTransferCode(game);
       } catch {
-        // Fallback local code if offline or server temporary error (match ID in URL remains authoritative)
-        const idSuffix = game.id.replace(/[^a-zA-Z0-9]/g, '').slice(-3).toUpperCase();
-        const rand = Math.floor(100 + Math.random() * 900);
-        code = `BSK-${idSuffix || rand}`;
+        const idSuffix = game.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase();
+        code = `BSK-${idSuffix || 'LIVE'}`;
       }
       setPinCode(code);
 
@@ -364,12 +367,21 @@ export const LiveSpectatorQRModal: React.FC<LiveSpectatorQRModalProps> = ({
 
         {/* Modal Footer */}
         <div className="px-4 py-2.5 bg-[#071328] border-t border-[#203a70] flex items-center justify-between gap-2 shrink-0 flex-wrap">
-          <div className="flex items-center gap-2 text-[10px] font-mono text-emerald-400 font-bold">
-            <Wifi className="w-3 h-3 animate-pulse shrink-0" />
+          <div
+            className={`flex items-center gap-2 text-[10px] font-mono font-bold ${
+              syncBadge && !syncBadge.cloudOk ? 'text-amber-300' : 'text-emerald-400'
+            }`}
+            title={syncBadge?.errorMessage || 'Estado de publicación en nube y servidor para dispositivos QR'}
+          >
+            <Wifi className={`w-3 h-3 shrink-0 ${syncBadge && !syncBadge.cloudOk ? 'text-amber-400' : 'animate-pulse text-emerald-400'}`} />
             <span>
               {syncBadge
-                ? `${syncBadge.cloudOk ? 'Nube + ' : ''}${syncBadge.serverOk ? 'Servidor ' : ''}Activo · ${syncBadge.time}`
-                : 'Streaming SSE y Nube Activo'}
+                ? syncBadge.cloudOk
+                  ? `Nube QR + Servidor Activo · ${syncBadge.time}`
+                  : syncBadge.serverOk
+                  ? `Solo servidor local · Pulsa Sincronizar para activar nube QR`
+                  : `Sin conexión nube QR · Reintentando...`
+                : 'Conectando Nube QR y Servidor...'}
             </span>
           </div>
 

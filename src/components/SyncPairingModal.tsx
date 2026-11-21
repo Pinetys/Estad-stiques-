@@ -4,6 +4,7 @@ import { DeviceRole, setDeviceRole as persistDeviceRole } from '../utils/deviceR
 import { syncEngine, SyncEngineStatus } from '../lib/syncEngine';
 import {
   saveGameToLibrary,
+  upsertLibraryMatchSyncOnly,
   getSavedGamesFromStorage,
   saveAllGamesToStorage,
   extractAndNormalizeGamesFromImport,
@@ -44,7 +45,9 @@ import {
   Eye,
   Upload,
   FileJson,
+  FileText,
 } from 'lucide-react';
+import { ActaImportModal } from './ActaImportModal';
 
 export type SyncPairingTab = 'emit' | 'receive' | 'import' | 'role';
 
@@ -56,6 +59,7 @@ interface SyncPairingModalProps {
   onChangeDeviceRole: (role: DeviceRole) => void;
   onLoadGame: (game: Game) => void;
   initialTab?: SyncPairingTab;
+  recordedTeams?: TeamProfile[];
   onImportCompleted?: (matches: Game[], teams: TeamProfile[]) => void;
 }
 
@@ -67,6 +71,7 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
   onChangeDeviceRole,
   onLoadGame,
   initialTab = 'emit',
+  recordedTeams,
   onImportCompleted,
 }) => {
   const [activeTab, setActiveTab] = useState<SyncPairingTab>(initialTab);
@@ -87,6 +92,8 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
   const [attachedFileName, setAttachedFileName] = useState<string | null>(null);
   const [isDraggingJson, setIsDraggingJson] = useState(false);
   const jsonFileInputRef = useRef<HTMLInputElement>(null);
+  const [showActaImportModal, setShowActaImportModal] = useState(false);
+  const [actaInitialFile, setActaInitialFile] = useState<File | null>(null);
 
   // Auto-detected live matches on the local network / server (Zero-QR discovery)
   const [discoveredMatch, setDiscoveredMatch] = useState<Game | null>(null);
@@ -177,7 +184,7 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
     playSound('score', true);
     triggerHaptic('heavy', true);
     syncEngine.setWatchedMatchId(game.id);
-    saveGameToLibrary(game);
+    upsertLibraryMatchSyncOnly(game);
 
     onChangeDeviceRole('monitor');
     persistDeviceRole('monitor');
@@ -200,7 +207,7 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
     try {
       const game = await syncEngine.fetchGameByTransferCode(inputCode.trim());
       syncEngine.setWatchedMatchId(game.id);
-      saveGameToLibrary(game);
+      upsertLibraryMatchSyncOnly(game);
 
       // Automatically switch this receiving computer to Monitor Mode (Solo Lectura)
       onChangeDeviceRole('monitor');
@@ -236,8 +243,13 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
     try {
       await syncEngine.pushAllLocalDataToServer();
       await syncEngine.syncAll({ force: true });
+      const remainingPending = syncEngine.getPendingCloudMatchIds().size;
       playSound('score', true);
-      setSuccessMsg('Sincronización forzada completada con éxito.');
+      if (remainingPending > 0) {
+        setSuccessMsg(`Servidor sincronizado. Quedan ${remainingPending} partido(s) pendientes de subir a Firestore (reintenta en unos segundos).`);
+      } else {
+        setSuccessMsg('Sincronización forzada completada con éxito (Servidor y Firestore al día).');
+      }
     } catch (err: any) {
       setErrorMsg('Error en la sincronización: ' + err.message);
     } finally {
@@ -321,6 +333,24 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
   };
 
   const processSelectedJsonFile = async (file: File) => {
+    const lowerName = file.name.toLowerCase();
+    const isPdfOrImage =
+      file.type === 'application/pdf' ||
+      lowerName.endsWith('.pdf') ||
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|heic)$/i.test(lowerName);
+
+    if (isPdfOrImage) {
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      setActaInitialFile(file);
+      setShowActaImportModal(true);
+      if (jsonFileInputRef.current) {
+        jsonFileInputRef.current.value = '';
+      }
+      return;
+    }
+
     setIsImportingJson(true);
     setErrorMsg(null);
     setAttachedFileName(file.name);
@@ -612,9 +642,37 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
             </div>
           )}
 
-          {/* TAB 3: IMPORTAR JSON */}
+          {/* TAB 3: IMPORTAR JSON Y ACTA PDF/FOTO */}
           {activeTab === 'import' && (
             <div className="space-y-4">
+              {/* Post-Match Official Acta Importer (PDF / Photo) */}
+              <div className="bg-gradient-to-r from-amber-950/50 via-[#141A29] to-orange-950/40 border-2 border-amber-500/50 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-300 flex items-center justify-center shrink-0">
+                    <FileText className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wide">
+                      Importar Acta Oficial (PDF o Foto)
+                    </h3>
+                    <p className="text-[11px] text-gray-300 mt-0.5 leading-snug">
+                      Sube un acta PDF de BasketStats/Federación o una foto del acta en papel para extraer tanteos, cuartos y estadísticas automáticamente.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActaInitialFile(null);
+                    setShowActaImportModal(true);
+                  }}
+                  className="px-4 py-2.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-mono font-black text-xs uppercase rounded-xl shadow-lg flex items-center justify-center gap-1.5 shrink-0 transition active:scale-95 cursor-pointer"
+                >
+                  <FileText className="w-4 h-4" />
+                  <span>Subir Acta PDF/Foto</span>
+                </button>
+              </div>
+
               <div
                 onDragOver={e => {
                   e.preventDefault();
@@ -648,7 +706,7 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
                     Importar Archivo JSON
                   </h3>
                   <p className="text-xs text-gray-400 mt-1">
-                    Adjunta o arrastra aquí un archivo <code>.json</code> (partido individual, Coach Pinety, acta exportada o copia de seguridad). Se carga al instante en pista y se sincroniza sin borrar tus datos.
+                    Adjunta o arrastra aquí un archivo <code>.json</code> (partido individual, Coach Pinety, copia de seguridad) o incluso un acta <code>.pdf</code>/foto.
                   </p>
                   {attachedFileName && (
                     <p className="text-[11px] font-mono text-emerald-300 mt-1.5">
@@ -799,13 +857,17 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
 
                 <div className="grid grid-cols-2 gap-2 text-[11px]">
                   <div className="bg-neutral-900/60 p-2 rounded-xl">
-                    <span className="text-gray-500 block text-[9px]">CANAL STREAMING</span>
-                    <span className="text-emerald-400 font-bold">SSE Server / Firestore</span>
+                    <span className="text-gray-500 block text-[9px]">PENDIENTES EN NUBE (FIRESTORE)</span>
+                    <span className={status.pendingCloudCount > 0 ? 'text-amber-400 font-bold' : 'text-emerald-400 font-bold'}>
+                      {status.pendingCloudCount > 0
+                        ? `${status.pendingCloudCount} partido(s) por subir`
+                        : 'Todo subido (0 pendientes)'}
+                    </span>
                   </div>
                   <div className="bg-neutral-900/60 p-2 rounded-xl">
-                    <span className="text-gray-500 block text-[9px]">COLA OFFLINE (PENDIENTES)</span>
+                    <span className="text-gray-500 block text-[9px]">COLA OFFLINE (SERVIDOR)</span>
                     <span className={status.pendingOfflineCount > 0 ? 'text-amber-400 font-bold' : 'text-gray-300'}>
-                      {status.pendingOfflineCount} jugadas
+                      {status.pendingOfflineCount} pendientes
                     </span>
                   </div>
                   <div className="bg-neutral-900/60 p-2 rounded-xl">
@@ -845,6 +907,28 @@ export const SyncPairingModal: React.FC<SyncPairingModalProps> = ({
           </button>
         </div>
       </div>
+
+      {showActaImportModal && (
+        <ActaImportModal
+          isOpen={showActaImportModal}
+          onClose={() => {
+            setShowActaImportModal(false);
+            setActaInitialFile(null);
+          }}
+          recordedTeams={recordedTeams && recordedTeams.length > 0 ? recordedTeams : getRegisteredTeams()}
+          defaultTeamId={currentGame.teamId}
+          initialFile={actaInitialFile}
+          onImported={(savedGame, allGames, allTeams) => {
+            onImportCompleted?.(allGames, allTeams);
+            setLastImportedMatch(savedGame);
+            setShowActaImportModal(false);
+            setActaInitialFile(null);
+            setSuccessMsg(
+              `¡Acta importada y guardada en su equipo! (${savedGame.homeTeamName} ${savedGame.homeScore}-${savedGame.awayScore} ${savedGame.awayTeamName})`
+            );
+          }}
+        />
+      )}
     </div>
   );
 };
