@@ -6,6 +6,7 @@ import {
   isDemoGame,
   addDeletedTombstone,
   resolveFreshestMatch,
+  saveSafetyBackupAsync,
 } from '../utils/libraryUtils';
 import { getDeviceRole } from '../utils/deviceRole';
 import {
@@ -261,6 +262,7 @@ class AutoSyncManager {
   private watchedMatchId: string | null = null;
   private lastKnownServerUpdate: number = 0;
   private lastRealtimeDeliveryAt: Map<string, number> = new Map();
+  private lastFirestoreMatchPushAt: number = 0;
 
   public currentStatus: SyncEngineStatus = {
     status: 'connected',
@@ -674,10 +676,8 @@ class AutoSyncManager {
       const allIncomingTeams = [...serverTeams, ...cloudTeams];
       const mergedTeams = mergeCloudTeams(allIncomingTeams);
 
-      // Defensively back up the merged list in localStorage
-      try {
-        localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(mergedMatches));
-      } catch {}
+      // Defensively back up the merged list in IndexedDB (avoids localStorage 5MB limit)
+      void saveSafetyBackupAsync(mergedMatches);
 
       // Push missing or richer local matches/teams to Server & Firestore on forced sync (recorder devices only!)
       const isObserver = getDeviceRole() === 'spectator' || getDeviceRole() === 'monitor';
@@ -824,17 +824,24 @@ class AutoSyncManager {
     const executePush = async () => {
       let serverOk = false;
       let cloudOk = false;
+      const now = Date.now();
       const isFinished = stampedGame.status === 'finished';
       const shouldBypassCooldown = isFinished || Boolean(options.immediate) || isStructuralUpdate;
+      // Push to Firestore immediately on any structural event, pause, or finish;
+      // throttle clock-only heartbeats while clock runs to every 9s (~70% Firestore quota savings),
+      // while Express server still receives 2.5s live clock updates!
+      const isClockOnlyFirestoreDue = now - this.lastFirestoreMatchPushAt >= 9000;
+      const shouldPushFirestore = shouldBypassCooldown || isClockOnlyFirestoreDue;
 
       // 1. Post to Cloud Firestore (real-time cross-device sync)
-      if (isFirebaseConfigured && (!this.firestoreQuotaExceeded || shouldBypassCooldown)) {
+      if (isFirebaseConfigured && shouldPushFirestore && (!this.firestoreQuotaExceeded || shouldBypassCooldown)) {
         try {
           cloudOk = await syncMatchToCloud(stampedGame, isFinished, {
             bypassQuotaCooldown: shouldBypassCooldown,
             timeoutMs: isFinished ? 12000 : 8000,
           });
           if (cloudOk) {
+            this.lastFirestoreMatchPushAt = Date.now();
             this.firestoreQuotaExceeded = false;
             markMatchCloudPending(stampedGame.id, false);
           } else {
@@ -847,7 +854,7 @@ class AutoSyncManager {
         }
       }
 
-      // 2. Post to autonomous server sync
+      // 2. Post to autonomous server sync (always every 2.5s, zero Firestore quota)
       try {
         const res = await fetch('/api/sync/match', {
           method: 'POST',
@@ -861,9 +868,13 @@ class AutoSyncManager {
         // Server unreachable, will queue
       }
 
-      // CRITICAL: If Firestore failed while configured (especially on finished/important updates),
+      // CRITICAL: If Firestore failed while attempted (especially on finished/important updates),
       // keep it queued for Cloud retry even if local serverOk === true!
-      const needsCloudRetry = isFirebaseConfigured && !cloudOk && (isFinished || Boolean(options.immediate) || !serverOk);
+      const needsCloudRetry =
+        isFirebaseConfigured &&
+        shouldPushFirestore &&
+        !cloudOk &&
+        (isFinished || Boolean(options.immediate) || !serverOk);
       if (needsCloudRetry) {
         markMatchCloudPending(stampedGame.id, true);
         this.queueOfflineMutation('match', stampedGame.id, stampedGame, {
@@ -873,7 +884,7 @@ class AutoSyncManager {
       } else if (!serverOk) {
         this.queueOfflineMutation('match', stampedGame.id, stampedGame, {
           pendingServer: true,
-          pendingCloud: isFirebaseConfigured && !cloudOk,
+          pendingCloud: isFirebaseConfigured && shouldPushFirestore && !cloudOk,
         });
       }
 
@@ -881,11 +892,17 @@ class AutoSyncManager {
       if (serverOk || cloudOk) {
         this.notifyStatus({
           status: 'connected',
-          engineMode: cloudOk ? 'dual' : 'server-only',
+          engineMode:
+            cloudOk || (!shouldPushFirestore && isFirebaseConfigured && !this.firestoreQuotaExceeded)
+              ? 'dual'
+              : 'server-only',
           lastSyncTime: new Date(),
           pendingOfflineCount: getOfflineQueue().length,
           pendingCloudCount,
-          errorMessage: !cloudOk && isFinished ? (lastFirestoreErrorMessage || 'Pendiente de subir a la nube') : undefined,
+          errorMessage:
+            shouldPushFirestore && !cloudOk && isFinished
+              ? lastFirestoreErrorMessage || 'Pendiente de subir a la nube'
+              : undefined,
         });
       } else {
         this.notifyStatus({
@@ -935,6 +952,9 @@ class AutoSyncManager {
           bypassQuotaCooldown: true,
           timeoutMs: 12000,
         });
+        if (ok) {
+          this.lastFirestoreMatchPushAt = Date.now();
+        }
         markMatchCloudPending(stampedGame.id, !ok);
         return ok;
       } catch (err: any) {
@@ -1060,9 +1080,9 @@ class AutoSyncManager {
     const allMatches = getSavedGamesFromStorage();
     const allTeams = getRegisteredTeams();
 
-    // 0. Safety backup: safeguard local state in localStorage
+    // 0. Safety backup: safeguard local state in IndexedDB (avoids 5MB localStorage limit)
+    void saveSafetyBackupAsync(allMatches);
     try {
-      localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(allMatches));
       localStorage.setItem('basketstats_teams_backup_safety', JSON.stringify(allTeams));
     } catch {}
 

@@ -56,8 +56,9 @@ import {
   resolveFreshestMatch,
   upsertLibraryMatchSyncOnly,
   flushPendingLibraryStorageWrite,
+  hydrateLibraryFromIndexedDB,
 } from './utils/libraryUtils';
-import { flushPendingVaultWrite } from './utils/vaultBackups';
+import { flushPendingVaultWrite, hydrateVaultFromIndexedDB } from './utils/vaultBackups';
 import {
   sanitizeAndIsolateLibraryGames,
   ensureFivePlayersOnCourt,
@@ -532,6 +533,7 @@ export default function App() {
   // Recover any previously closed/finished matches stranded only in the recovery vault
   // and keep libraryGames state synced in real time when any component saves or closes a game.
   useEffect(() => {
+    let isCancelled = false;
     try {
       const recovered = recoverFinishedVaultMatchesToLibrary();
       const currentTeams = getRegisteredTeams();
@@ -541,6 +543,20 @@ export default function App() {
       }
       setLibraryGames(sanitized);
     } catch {}
+
+    // Hydrate full match history & vault snapshots from IndexedDB asynchronously on boot
+    Promise.all([hydrateLibraryFromIndexedDB(), hydrateVaultFromIndexedDB()])
+      .then(() => {
+        if (isCancelled) return;
+        const recovered = recoverFinishedVaultMatchesToLibrary();
+        const currentTeams = getRegisteredTeams();
+        const { sanitized, changed } = sanitizeAndIsolateLibraryGames(recovered, currentTeams);
+        if (changed) {
+          saveGamesToStorage(sanitized);
+        }
+        setLibraryGames(sanitized);
+      })
+      .catch(() => {});
 
     const handleLibraryUpdated = (e?: Event) => {
       const customEvent = e as CustomEvent<{ savedGame?: Game }> | undefined;
@@ -553,7 +569,10 @@ export default function App() {
       setTeams(getRegisteredTeams());
     };
     window.addEventListener('basketstats-library-updated', handleLibraryUpdated);
-    return () => window.removeEventListener('basketstats-library-updated', handleLibraryUpdated);
+    return () => {
+      isCancelled = true;
+      window.removeEventListener('basketstats-library-updated', handleLibraryUpdated);
+    };
   }, []);
 
   useEffect(() => {

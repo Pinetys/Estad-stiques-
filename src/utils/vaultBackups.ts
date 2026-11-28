@@ -1,4 +1,5 @@
 import { Game } from '../types';
+import { IDB_KEYS, idbGet, idbSet, isIndexedDBSupported } from './indexedDbStorage';
 
 export interface GameSnapshot {
   id: string;
@@ -21,6 +22,8 @@ const MAX_SNAPSHOTS = 40;
 let cachedVaultSnapshots: GameSnapshot[] | null = null;
 let pendingVaultWriteTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingVaultToWrite: GameSnapshot[] | null = null;
+let isVaultIdbHydrated = false;
+let vaultHydrationPromise: Promise<GameSnapshot[]> | null = null;
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
@@ -39,6 +42,78 @@ function cloneGameFast(game: Game): Game {
   return JSON.parse(JSON.stringify(game));
 }
 
+function writeVaultFallbackLocal(snapshots: GameSnapshot[]): void {
+  if (isIndexedDBSupported() && isVaultIdbHydrated) return;
+  try {
+    // Keep localStorage fallback compact (max 5 snapshots) so we never trigger QuotaExceededError
+    localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(snapshots.slice(0, 5)));
+  } catch {}
+}
+
+function persistVaultSnapshots(snapshots: GameSnapshot[]): void {
+  if (isIndexedDBSupported()) {
+    void idbSet(IDB_KEYS.VAULT_SNAPSHOTS, snapshots).then((ok) => {
+      if (!ok) {
+        writeVaultFallbackLocal(snapshots);
+      }
+    });
+    return;
+  }
+  writeVaultFallbackLocal(snapshots);
+}
+
+export async function hydrateVaultFromIndexedDB(): Promise<GameSnapshot[]> {
+  if (vaultHydrationPromise) return vaultHydrationPromise;
+
+  vaultHydrationPromise = (async () => {
+    try {
+      const idbList = await idbGet<GameSnapshot[]>(IDB_KEYS.VAULT_SNAPSHOTS);
+      let localList: GameSnapshot[] = [];
+      try {
+        const raw = localStorage.getItem(VAULT_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) localList = parsed;
+        }
+      } catch {}
+
+      const memList = cachedVaultSnapshots || [];
+      const mergedMap = new Map<string, GameSnapshot>();
+
+      [...(Array.isArray(idbList) ? idbList : []), ...localList, ...memList].forEach((snap) => {
+        if (!snap || !snap.gameId || !snap.gameData) return;
+        const key = `${snap.gameId}_${snap.eventsCount ?? 0}`;
+        const existing = mergedMap.get(key);
+        if (!existing || (snap.timestamp || 0) >= (existing.timestamp || 0)) {
+          mergedMap.set(key, snap);
+        }
+      });
+
+      const merged = Array.from(mergedMap.values())
+        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+        .slice(0, MAX_SNAPSHOTS);
+
+      cachedVaultSnapshots = merged;
+      isVaultIdbHydrated = true;
+
+      if (isIndexedDBSupported()) {
+        const savedOk = await idbSet(IDB_KEYS.VAULT_SNAPSHOTS, merged);
+        if (savedOk) {
+          try {
+            localStorage.removeItem(VAULT_STORAGE_KEY);
+          } catch {}
+        }
+      }
+      return [...merged];
+    } catch {
+      isVaultIdbHydrated = true;
+      return getVaultSnapshots();
+    }
+  })();
+
+  return vaultHydrationPromise;
+}
+
 export function flushPendingVaultWrite(): void {
   if (pendingVaultWriteTimer) {
     clearTimeout(pendingVaultWriteTimer);
@@ -47,11 +122,7 @@ export function flushPendingVaultWrite(): void {
   if (pendingVaultToWrite) {
     const toWrite = pendingVaultToWrite;
     pendingVaultToWrite = null;
-    try {
-      localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(toWrite));
-    } catch (e) {
-      console.warn('Failed to flush vault snapshots:', e);
-    }
+    persistVaultSnapshots(toWrite);
   }
 }
 
@@ -120,18 +191,7 @@ export function saveSnapshotToVault(game: Game): void {
           const toWrite = pendingVaultToWrite;
           pendingVaultToWrite = null;
           if (!toWrite) return;
-          const win = window as any;
-          if (typeof win.requestIdleCallback === 'function') {
-            win.requestIdleCallback(() => {
-              try {
-                localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(toWrite));
-              } catch {}
-            }, { timeout: 2000 });
-          } else {
-            try {
-              localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(toWrite));
-            } catch {}
-          }
+          persistVaultSnapshots(toWrite);
         }, 1500);
       }
       return;
@@ -142,7 +202,7 @@ export function saveSnapshotToVault(game: Game): void {
       pendingVaultWriteTimer = null;
     }
     pendingVaultToWrite = null;
-    localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(updated));
+    persistVaultSnapshots(updated);
   } catch (e) {
     console.warn('Failed to save snapshot to vault:', e);
   }
@@ -257,4 +317,49 @@ export function scanDeviceForMatches(query: string = ''): Array<{ source: string
   }
 
   return results;
+}
+
+export async function scanDeviceForMatchesAsync(
+  query: string = ''
+): Promise<Array<{ source: string; game: Partial<Game> }>> {
+  await hydrateVaultFromIndexedDB();
+  const baseResults = scanDeviceForMatches(query);
+  const normalized = query.toLowerCase().trim();
+
+  try {
+    const [idbLib, idbBackup] = await Promise.all([
+      idbGet<Game[]>(IDB_KEYS.GAMES_LIBRARY),
+      idbGet<Game[]>(IDB_KEYS.GAMES_BACKUP_SAFETY),
+    ]);
+    const seenIds = new Set(baseResults.map(r => `${r.source}:${r.game.id || ''}`));
+
+    if (Array.isArray(idbLib)) {
+      idbLib.forEach(g => {
+        if (!g || !g.id) return;
+        const text = `${g.homeTeamName || ''} ${g.awayTeamName || ''} ${g.category || ''} ${g.date || ''}`.toLowerCase();
+        if (!normalized || text.includes(normalized)) {
+          const key = `IndexedDB (Biblioteca):${g.id}`;
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            baseResults.push({ source: 'IndexedDB (Biblioteca)', game: g });
+          }
+        }
+      });
+    }
+    if (Array.isArray(idbBackup)) {
+      idbBackup.forEach(g => {
+        if (!g || !g.id) return;
+        const text = `${g.homeTeamName || ''} ${g.awayTeamName || ''} ${g.category || ''} ${g.date || ''}`.toLowerCase();
+        if (!normalized || text.includes(normalized)) {
+          const key = `IndexedDB (Copia de Seguridad):${g.id}`;
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            baseResults.push({ source: 'IndexedDB (Copia de Seguridad)', game: g });
+          }
+        }
+      });
+    }
+  } catch {}
+
+  return baseResults;
 }

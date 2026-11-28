@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { Game, TeamProfile } from '../types';
 import { fetchAllMatchesFromCloud, syncMatchToCloud } from '../lib/firebase';
-import { scanDeviceForMatches, getVaultSnapshots } from '../utils/vaultBackups';
+import { scanDeviceForMatchesAsync } from '../utils/vaultBackups';
 import { saveGameToLibrary, getSavedGamesFromStorage, saveGamesToStorage } from '../utils/libraryUtils';
 import { playSound, triggerHaptic } from '../utils/soundHaptics';
 import { MatchStatsCompletionModal } from './MatchStatsCompletionModal';
@@ -95,8 +95,8 @@ export const EmergencyRecoveryModal: React.FC<EmergencyRecoveryModalProps> = ({
       });
       setCloudMatches(sortedRemote);
 
-      // 3. Scan device storage and snapshot vault
-      const local = scanDeviceForMatches();
+      // 3. Scan device storage (IndexedDB, localStorage, and snapshot vault)
+      const local = await scanDeviceForMatchesAsync();
       setLocalScannedMatches(local);
     } catch (e) {
       console.warn('Scan error:', e);

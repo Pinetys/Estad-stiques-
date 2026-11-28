@@ -6,6 +6,7 @@ import { getDeviceRole } from './deviceRole';
 import { saveSnapshotToVault, getVaultSnapshots } from './vaultBackups';
 import { areCategoriesCompatible, resolveOwningTeamForGame } from './teamIsolation';
 import { BRAFA_VS_TURO_SENIOR_GAME } from '../data/brafaTuroSeniorMatch';
+import { IDB_KEYS, idbGet, idbSet, isIndexedDBSupported } from './indexedDbStorage';
 
 export const LIBRARY_STORAGE_KEY = 'basketstats_games_library_v2';
 export const LIBRARY_INITIALIZED_KEY = 'basketstats_library_initialized_v2';
@@ -1436,6 +1437,8 @@ let cachedLibraryGames: Game[] | null = null;
 let pendingLibraryWriteTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingLibraryGamesToWrite: Game[] | null = null;
 let lastSafetyBackupWriteAt = 0;
+let isIdbLibraryHydrated = false;
+let idbLibraryHydrationPromise: Promise<Game[]> | null = null;
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
@@ -1445,19 +1448,167 @@ if (typeof window !== 'undefined') {
   });
 }
 
-function writeLibraryToLocalStorageSync(cleanGames: Game[], includeSafetyBackup: boolean): void {
+function buildCompactBootMirror(cleanGames: Game[]): Game[] {
+  if (cleanGames.length <= 6) return cleanGames;
+  return [...cleanGames]
+    .sort((a, b) => {
+      const tA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+      const tB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+      return tB - tA;
+    })
+    .slice(0, 6);
+}
+
+export async function saveSafetyBackupAsync(games: Game[]): Promise<void> {
+  const cleanGames = games.filter(g => !isDemoGame(g));
+  if (isIndexedDBSupported()) {
+    const ok = await idbSet(IDB_KEYS.GAMES_BACKUP_SAFETY, cleanGames);
+    if (ok) {
+      try {
+        localStorage.removeItem('basketstats_matches_backup_safety');
+      } catch {}
+      return;
+    }
+  }
+  try {
+    localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(buildCompactBootMirror(cleanGames)));
+  } catch {}
+}
+
+function writeLibraryToStorage(cleanGames: Game[], includeSafetyBackup: boolean): void {
+  const now = Date.now();
+  const shouldWriteSafety = includeSafetyBackup || now - lastSafetyBackupWriteAt > 30000;
+
+  if (isIndexedDBSupported()) {
+    const persistToIdb = async () => {
+      // Wait for boot hydration before writing full library so we never overwrite older IDB matches
+      if (!isIdbLibraryHydrated) {
+        await hydrateLibraryFromIndexedDB();
+        // Merge cleanGames on top of whatever was hydrated
+        const map = new Map<string, Game>();
+        (cachedLibraryGames || []).forEach(g => map.set(g.id, g));
+        cleanGames.forEach(g => {
+          const ex = map.get(g.id);
+          map.set(g.id, ex ? resolveFreshestMatch(g, ex) : g);
+        });
+        const merged = Array.from(map.values()).filter(g => !isDemoGame(g));
+        cachedLibraryGames = merged;
+        await idbSet(IDB_KEYS.GAMES_LIBRARY, merged);
+        if (shouldWriteSafety) {
+          lastSafetyBackupWriteAt = Date.now();
+          await idbSet(IDB_KEYS.GAMES_BACKUP_SAFETY, merged);
+        }
+        return;
+      }
+
+      const ok = await idbSet(IDB_KEYS.GAMES_LIBRARY, cleanGames);
+      if (ok) {
+        if (shouldWriteSafety) {
+          lastSafetyBackupWriteAt = Date.now();
+          await idbSet(IDB_KEYS.GAMES_BACKUP_SAFETY, cleanGames);
+        }
+        try {
+          localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(buildCompactBootMirror(cleanGames)));
+          localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+          localStorage.removeItem('basketstats_matches_backup_safety');
+        } catch {}
+      }
+    };
+    void persistToIdb();
+    return;
+  }
+
   try {
     const serialized = JSON.stringify(cleanGames);
     localStorage.setItem(LIBRARY_STORAGE_KEY, serialized);
     localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
-    const now = Date.now();
-    if (includeSafetyBackup || now - lastSafetyBackupWriteAt > 30000) {
+    if (shouldWriteSafety) {
       localStorage.setItem('basketstats_matches_backup_safety', serialized);
       lastSafetyBackupWriteAt = now;
     }
   } catch (e) {
     console.error('Error saving games library to storage:', e);
   }
+}
+
+export async function hydrateLibraryFromIndexedDB(): Promise<Game[]> {
+  if (idbLibraryHydrationPromise) return idbLibraryHydrationPromise;
+
+  idbLibraryHydrationPromise = (async () => {
+    try {
+      const syncLocal = getSavedGamesFromStorage();
+      if (!isIndexedDBSupported()) {
+        isIdbLibraryHydrated = true;
+        return syncLocal;
+      }
+
+      const [idbMain, idbSafety] = await Promise.all([
+        idbGet<Game[]>(IDB_KEYS.GAMES_LIBRARY),
+        idbGet<Game[]>(IDB_KEYS.GAMES_BACKUP_SAFETY),
+      ]);
+
+      let legacySafety: Game[] = [];
+      try {
+        const rawSafety = localStorage.getItem('basketstats_matches_backup_safety');
+        if (rawSafety) {
+          const parsed = JSON.parse(rawSafety);
+          if (Array.isArray(parsed)) legacySafety = parsed;
+        }
+      } catch {}
+
+      const tombstones = new Set(getDeletedTombstones());
+      const mergedMap = new Map<string, Game>();
+
+      const ingest = (list: Game[] | null | undefined) => {
+        if (!Array.isArray(list)) return;
+        list.forEach((g) => {
+          if (!g || !g.id || tombstones.has(g.id) || !isAllowedOfficialOrUserGame(g)) return;
+          const existing = mergedMap.get(g.id);
+          if (!existing) {
+            mergedMap.set(g.id, g);
+          } else {
+            mergedMap.set(g.id, resolveFreshestMatch(existing, g));
+          }
+        });
+      };
+
+      ingest(idbSafety);
+      ingest(legacySafety);
+      ingest(idbMain);
+      ingest(syncLocal);
+      if (cachedLibraryGames) {
+        ingest(cachedLibraryGames);
+      }
+
+      const merged = Array.from(mergedMap.values()).filter(g => !isDemoGame(g));
+      cachedLibraryGames = merged;
+      isIdbLibraryHydrated = true;
+
+      const savedOk = await idbSet(IDB_KEYS.GAMES_LIBRARY, merged);
+      if (savedOk) {
+        await idbSet(IDB_KEYS.GAMES_BACKUP_SAFETY, merged);
+        lastSafetyBackupWriteAt = Date.now();
+        try {
+          // Shrink localStorage footprint to compact recent boot cache and drop duplicate 3.7MB backup
+          localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(buildCompactBootMirror(merged)));
+          localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+          localStorage.removeItem('basketstats_matches_backup_safety');
+        } catch {}
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('basketstats-library-updated', { detail: { updated: merged } })
+        );
+      }
+      return [...merged];
+    } catch {
+      isIdbLibraryHydrated = true;
+      return getSavedGamesFromStorage();
+    }
+  })();
+
+  return idbLibraryHydrationPromise;
 }
 
 export function flushPendingLibraryStorageWrite(): void {
@@ -1468,7 +1619,7 @@ export function flushPendingLibraryStorageWrite(): void {
   if (pendingLibraryGamesToWrite) {
     const toWrite = pendingLibraryGamesToWrite;
     pendingLibraryGamesToWrite = null;
-    writeLibraryToLocalStorageSync(toWrite, true);
+    writeLibraryToStorage(toWrite, true);
   }
 }
 
@@ -1499,7 +1650,7 @@ export function getSavedGamesFromStorage(): Game[] {
       if (!tombstones.has(BRAFA_VS_TURO_SENIOR_GAME.id) && ((!alreadySeeded && !existing) || isEmptyStub)) {
         const filtered = list.filter(g => g.id !== BRAFA_VS_TURO_SENIOR_GAME.id);
         const updated = [BRAFA_VS_TURO_SENIOR_GAME, ...filtered];
-        localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(updated));
+        localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(buildCompactBootMirror(updated)));
         localStorage.setItem(SENIOR_MATCH_SEEDED_KEY, 'true');
         return updated;
       }
@@ -1553,7 +1704,7 @@ export function getSavedGamesFromStorage(): Game[] {
       const tombstones = new Set(getDeletedTombstones());
       const cleanGames = parsed.filter(g => isAllowedOfficialOrUserGame(g) && !tombstones.has(g.id));
       if (cleanGames.length !== parsed.length) {
-        localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(cleanGames));
+        localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(buildCompactBootMirror(cleanGames)));
       }
       cachedLibraryGames = ensureSeniorMatchPresent(cleanGames);
       return [...cachedLibraryGames];
@@ -1587,8 +1738,16 @@ export function purgeAllGamesFromLibrary(): Game[] {
   }
   pendingLibraryGamesToWrite = null;
   cachedLibraryGames = [];
-  localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify([]));
-  localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+  isIdbLibraryHydrated = true;
+  if (isIndexedDBSupported()) {
+    void idbSet(IDB_KEYS.GAMES_LIBRARY, []);
+    void idbSet(IDB_KEYS.GAMES_BACKUP_SAFETY, []);
+  }
+  try {
+    localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify([]));
+    localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+    localStorage.removeItem('basketstats_matches_backup_safety');
+  } catch {}
   return [];
 }
 
@@ -1608,14 +1767,7 @@ export function saveGamesToStorage(
           const toWrite = pendingLibraryGamesToWrite;
           pendingLibraryGamesToWrite = null;
           if (!toWrite) return;
-          const win = window as any;
-          if (typeof win.requestIdleCallback === 'function') {
-            win.requestIdleCallback(() => writeLibraryToLocalStorageSync(toWrite, Boolean(options.includeSafetyBackup)), {
-              timeout: 1500,
-            });
-          } else {
-            writeLibraryToLocalStorageSync(toWrite, Boolean(options.includeSafetyBackup));
-          }
+          writeLibraryToStorage(toWrite, Boolean(options.includeSafetyBackup));
         }, 1200);
       }
       return;
@@ -1626,7 +1778,7 @@ export function saveGamesToStorage(
       pendingLibraryWriteTimer = null;
     }
     pendingLibraryGamesToWrite = null;
-    writeLibraryToLocalStorageSync(cleanGames, options.includeSafetyBackup !== false);
+    writeLibraryToStorage(cleanGames, options.includeSafetyBackup !== false);
   } catch (e) {
     console.error('Error saving games library to storage:', e);
   }
@@ -2005,9 +2157,15 @@ export function clearAllGamesFromLibrary(): Game[] {
   }
   pendingLibraryGamesToWrite = null;
   cachedLibraryGames = [];
+  isIdbLibraryHydrated = true;
+  if (isIndexedDBSupported()) {
+    void idbSet(IDB_KEYS.GAMES_LIBRARY, []);
+    void idbSet(IDB_KEYS.GAMES_BACKUP_SAFETY, []);
+  }
   try {
     localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify([]));
     localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+    localStorage.removeItem('basketstats_matches_backup_safety');
   } catch (e) {
     console.error('Error clearing library:', e);
   }

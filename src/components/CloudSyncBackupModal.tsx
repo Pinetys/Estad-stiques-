@@ -11,6 +11,7 @@ import {
   readJsonFileSafely,
   extractAndSaveTacticalPlaysFromImport,
   pickBestMatchFromImport,
+  saveSafetyBackupAsync,
 } from '../utils/libraryUtils';
 import {
   getRegisteredTeams,
@@ -117,9 +118,9 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
     }, 10000);
 
     try {
-      // 0. Safety backup of local storage before sync
+      // 0. Safety backup in IndexedDB before sync
+      void saveSafetyBackupAsync(getSavedGamesFromStorage());
       try {
-        localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(getSavedGamesFromStorage()));
         localStorage.setItem('basketstats_teams_backup_safety', JSON.stringify(getRegisteredTeams()));
       } catch {}
 
@@ -156,9 +157,9 @@ export const CloudSyncBackupModal: React.FC<CloudSyncBackupModalProps> = ({
     }, 10000);
 
     try {
-      // 0. Safety backup
+      // 0. Safety backup in IndexedDB
+      void saveSafetyBackupAsync(getSavedGamesFromStorage());
       try {
-        localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(getSavedGamesFromStorage()));
         localStorage.setItem('basketstats_teams_backup_safety', JSON.stringify(getRegisteredTeams()));
       } catch {}
 
