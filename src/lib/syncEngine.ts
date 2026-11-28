@@ -776,7 +776,7 @@ class AutoSyncManager {
   /**
    * Save and broadcast a match immediately to Server & Firestore
    */
-  public saveAndSyncMatch(game: Game, options: { immediate?: boolean } = {}): void {
+  public saveAndSyncMatch(game: Game, options: { immediate?: boolean; skipLocalLibrarySave?: boolean } = {}): void {
     if (!game || !game.id || isDemoGame(game)) return;
 
     const stampedGame: Game = {
@@ -784,17 +784,20 @@ class AutoSyncManager {
       updatedAt: game.updatedAt || new Date().toISOString(),
     };
 
-    // 1. Immediately persist locally (primary + safety backup)
-    const library = getSavedGamesFromStorage();
-    const idx = library.findIndex(g => g.id === stampedGame.id);
-    let updated: Game[];
-    if (idx >= 0) {
-      updated = [...library];
-      updated[idx] = stampedGame;
-    } else {
-      updated = [stampedGame, ...library];
+    // 1. Immediately persist in memory cache (and defer heavy full-library disk write unless finished)
+    if (!options.skipLocalLibrarySave) {
+      const library = getSavedGamesFromStorage();
+      const idx = library.findIndex(g => g.id === stampedGame.id);
+      let updated: Game[];
+      if (idx >= 0) {
+        updated = [...library];
+        updated[idx] = stampedGame;
+      } else {
+        updated = [stampedGame, ...library];
+      }
+      const isFinished = stampedGame.status === 'finished';
+      saveGamesToStorage(updated, { defer: !isFinished, includeSafetyBackup: isFinished });
     }
-    saveGamesToStorage(updated);
 
     // Create structural fingerprint vs clock fingerprint
     const courtSignature = (stampedGame.players || []).filter(p => p.onCourt).map(p => p.id).sort().join(',');

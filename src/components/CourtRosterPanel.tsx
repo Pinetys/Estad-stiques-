@@ -88,13 +88,38 @@ export const CourtRosterPanel: React.FC<CourtRosterPanelProps> = ({
     );
   }, [game.players, game.settings.quarterDurationMinutes, game.settings.totalQuarters]);
 
-  const playerStatsMap = useMemo(() => {
+  const playerIdsKey = game.players.map(p => p.id).join(',');
+  const baseEventStatsMap = useMemo(() => {
     const map = new Map<string, ReturnType<typeof calculatePlayerStats>>();
     game.players.forEach(p => {
       map.set(p.id, calculatePlayerStats(p, game.events));
     });
     return map;
-  }, [game.players, game.events]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game.events, playerIdsKey]);
+
+  const playerStatsMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculatePlayerStats>>();
+    game.players.forEach(p => {
+      const base = baseEventStatsMap.get(p.id);
+      if (!base) {
+        map.set(p.id, calculatePlayerStats(p, game.events));
+        return;
+      }
+      const secondsPlayed = p.minutesPlayedSeconds || 0;
+      if (base.secondsPlayed === secondsPlayed) {
+        map.set(p.id, base);
+      } else {
+        map.set(p.id, {
+          ...base,
+          player: p,
+          secondsPlayed,
+          minutesPlayedFormatted: formatMinutesPlayed(secondsPlayed),
+        });
+      }
+    });
+    return map;
+  }, [game.players, baseEventStatsMap]);
 
   // Direct In-Game Substitution State (Ultra-Fast 2-Tap Swap)
   const [pendingOutId, setPendingOutId] = useState<string | null>(null);

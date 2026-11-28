@@ -55,7 +55,9 @@ import {
   resolveGameTeamAssignment,
   resolveFreshestMatch,
   upsertLibraryMatchSyncOnly,
+  flushPendingLibraryStorageWrite,
 } from './utils/libraryUtils';
+import { flushPendingVaultWrite } from './utils/vaultBackups';
 import {
   sanitizeAndIsolateLibraryGames,
   ensureFivePlayersOnCourt,
@@ -516,6 +518,10 @@ export default function App() {
   useEffect(() => {
     deviceRoleRef.current = deviceRole;
   }, [deviceRole]);
+  const gameRef = useRef<Game>(game);
+  gameRef.current = game;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const [showSyncPairingModal, setShowSyncPairingModal] = useState<boolean>(false);
   const [syncPairingInitialTab, setSyncPairingInitialTab] = useState<SyncPairingTab>('emit');
   const openSyncPairingModal = (tab: SyncPairingTab = 'emit') => {
@@ -536,7 +542,13 @@ export default function App() {
       setLibraryGames(sanitized);
     } catch {}
 
-    const handleLibraryUpdated = () => {
+    const handleLibraryUpdated = (e?: Event) => {
+      const customEvent = e as CustomEvent<{ savedGame?: Game }> | undefined;
+      const savedGame = customEvent?.detail?.savedGame;
+      // Avoid forcing full App re-render with 80+ library array on every live basket while on court tab
+      if (activeTabRef.current === 'live' && savedGame && savedGame.status !== 'finished') {
+        return;
+      }
       setLibraryGames(getSavedGamesFromStorage());
       setTeams(getRegisteredTeams());
     };
@@ -546,13 +558,13 @@ export default function App() {
 
   useEffect(() => {
     const handleOpenPinetyModal = (e: any) => {
-      const customGame = e?.detail?.game || game;
+      const customGame = e?.detail?.game || gameRef.current;
       setPinetyModalGame(customGame);
       setShowCoachPinetyModal(true);
     };
     window.addEventListener('open-coach-pinety-modal', handleOpenPinetyModal);
     return () => window.removeEventListener('open-coach-pinety-modal', handleOpenPinetyModal);
-  }, [game]);
+  }, []);
 
   // Battery & Visual Refresh Rate Controller (100ms vs 1s)
   const batteryInfo = useBatteryStatus();
@@ -1461,16 +1473,19 @@ export default function App() {
   useEffect(() => {
     const handleEmergencySave = () => {
       try {
-        const snapshot = JSON.stringify(game);
+        const latestGame = gameRef.current;
+        const snapshot = JSON.stringify(latestGame);
         localStorage.setItem(STORAGE_KEY, snapshot);
         localStorage.setItem(CURRENT_GAME_BACKUP_KEY, snapshot);
         const currentRole = deviceRoleRef.current || deviceRole;
-        const hasActivity = hasRecordedMatchActivity(game);
+        const hasActivity = hasRecordedMatchActivity(latestGame);
         if (hasActivity && currentRole === 'recorder') {
-          upsertLibraryMatchSyncOnly(game);
+          upsertLibraryMatchSyncOnly(latestGame);
         }
+        flushPendingLibraryStorageWrite();
+        flushPendingVaultWrite();
         if (currentRole === 'recorder' && hasActivity && typeof navigator !== 'undefined' && navigator.sendBeacon) {
-          const blob = new Blob([JSON.stringify({ match: game })], { type: 'application/json' });
+          const blob = new Blob([JSON.stringify({ match: latestGame })], { type: 'application/json' });
           navigator.sendBeacon('/api/sync/match', blob);
         }
       } catch {}
@@ -1480,7 +1495,7 @@ export default function App() {
         handleEmergencySave();
       } else {
         try {
-          const snapshot = JSON.stringify(game);
+          const snapshot = JSON.stringify(gameRef.current);
           localStorage.setItem(STORAGE_KEY, snapshot);
           localStorage.setItem(CURRENT_GAME_BACKUP_KEY, snapshot);
         } catch {}
@@ -1494,7 +1509,7 @@ export default function App() {
       window.removeEventListener('pagehide', handleEmergencySave);
       document.removeEventListener('visibilitychange', handleVisibilitySave);
     };
-  }, [game, deviceRole]);
+  }, [deviceRole]);
 
   useEffect(() => {
     try {
@@ -1532,12 +1547,22 @@ export default function App() {
       const currentSignature = `${game.id}_${game.homeScore}_${game.awayScore}_${game.events?.length || 0}_${game.currentQuarter}_${game.homeQuarterFouls}_${game.awayQuarterFouls}_${game.homeTimeouts}_${game.awayTimeouts}_${game.status}_${game.isClockRunning}_${Boolean(game.settings?.courtMode)}_${game.homeTeamName}_${game.awayTeamName}_${game.notes || ''}_${courtSignature}_${lastEventId}_${lastEventDetail}_${awayPlayersSig}_${pausedClockAndMinsSig}`;
       const hasStructuralChange = currentSignature !== lastStructuralSignatureRef.current;
 
-      // 1. ALWAYS persist active match state synchronously to STORAGE_KEY + backup on every update
-      // (~15KB localStorage write takes <0.2ms, guaranteeing zero data loss on abrupt refresh)
-      lastLocalStatePersistRef.current = now;
-      const serialized = JSON.stringify(game);
-      localStorage.setItem(STORAGE_KEY, serialized);
-      localStorage.setItem(CURRENT_GAME_BACKUP_KEY, serialized);
+      // 1. Persist active match state to STORAGE_KEY immediately on structural edits/pause/finish,
+      // and throttle pure 1s clock ticks to every 4s (beforeunload/visibilitychange already flushes immediately on exit)
+      const shouldPersistActiveNow =
+        hasStructuralChange ||
+        !game.isClockRunning ||
+        game.status === 'finished' ||
+        now - lastLocalStatePersistRef.current >= 4000;
+
+      if (shouldPersistActiveNow) {
+        lastLocalStatePersistRef.current = now;
+        const serialized = JSON.stringify(game);
+        localStorage.setItem(STORAGE_KEY, serialized);
+        if (hasStructuralChange || !game.isClockRunning || game.status === 'finished') {
+          localStorage.setItem(CURRENT_GAME_BACKUP_KEY, serialized);
+        }
+      }
 
       if (isRemoteSyncInProgressRef.current) {
         isRemoteSyncInProgressRef.current = false;
@@ -1557,16 +1582,16 @@ export default function App() {
 
         if (hasPersistableMatchData) {
           saveGameToLibrary(game);
-          setLibraryGames(getSavedGamesFromStorage());
+          if (activeTabRef.current !== 'live' || game.status === 'finished') {
+            setLibraryGames(getSavedGamesFromStorage());
+          }
         } else if (game.status === 'live' || game.isClockRunning || (game.awayTeamName && game.awayTeamName !== 'Equipo Rival')) {
           syncEngine.saveAndSyncMatch(game, { immediate: true });
         }
       } else if (isPeriodicClockBroadcastDue) {
         lastClockCloudBroadcastRef.current = now;
-        if (hasPersistableMatchData) {
-          upsertLibraryMatchSyncOnly(game);
-        }
-        syncEngine.saveAndSyncMatch(game, { immediate: false });
+        // Broadcast lightweight single-match state to spectators/cloud without rewriting full 80+ match library every 2.5s
+        syncEngine.saveAndSyncMatch(game, { immediate: false, skipLocalLibrarySave: true });
       }
     } catch {
       // Storage quota or private mode
@@ -3259,10 +3284,10 @@ export default function App() {
                 {showMobileHeaderMenu && (
                   <>
                     <div
-                      className="fixed inset-0 z-40 bg-[#060f22]/70 backdrop-blur-xs transition-opacity"
+                      className="fixed inset-0 z-40 bg-[#060f22]/85 transition-opacity"
                       onClick={() => setShowMobileHeaderMenu(false)}
                     />
-                    <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 bg-[#0d1633]/98 backdrop-blur-md border border-blue-800/80 rounded-2xl shadow-2xl p-2.5 z-50 flex flex-col gap-2 animate-in fade-in slide-in-from-top-2 duration-200 max-h-[calc(100dvh-7.5rem)] overflow-y-auto">
+                    <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 bg-[#0d1633] border border-blue-800/80 rounded-2xl shadow-2xl p-2.5 z-50 flex flex-col gap-2 animate-in fade-in slide-in-from-top-2 duration-200 max-h-[calc(100dvh-7.5rem)] overflow-y-auto">
                       {/* Prominent Accessible Close Header */}
                       <div className="flex items-center justify-between px-2 py-1 pb-2 border-b border-blue-900/60">
                         <div className="flex items-center gap-2">
@@ -3967,7 +3992,7 @@ export default function App() {
           </div>
 
           {/* High Density Mobile Bottom Navigation Bar (5 Primary Tabs) */}
-          <div className="shrink-0 z-40 bg-[#0e224a]/95 border-t-2 border-[#D4AF37] backdrop-blur-md pb-safe shadow-2xl w-full">
+          <div className="shrink-0 z-40 bg-[#0e224a] border-t-2 border-[#D4AF37] pb-safe shadow-2xl w-full">
             <div className="max-w-xl mx-auto grid grid-cols-5 px-1 py-1 gap-1">
               {/* Teams Hub Tab (Primary Entry Point) */}
               <button

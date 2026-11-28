@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Game, PlayEvent, Player, StatActionType, PendingShot } from '../types';
 import { ACTION_DEFINITIONS } from '../data/defaultData';
 import {
@@ -570,19 +570,26 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
     }
   };
 
+  const isActionsLockedRef = useRef(isActionsLocked);
+  isActionsLockedRef.current = isActionsLocked;
+  const soundEnabledRef = useRef(game.settings.soundEnabled);
+  soundEnabledRef.current = game.settings.soundEnabled;
+  const vibrationEnabledRef = useRef(game.settings.vibrationEnabled);
+  vibrationEnabledRef.current = game.settings.vibrationEnabled;
+
   // 1. STEP 1: USER PRESSES ACTION BUTTON -> PROMPT FOR PLAYER (FIRST ACTION, THEN PLAYER)
-  const handleInitiateAction = (actionType: StatActionType) => {
-    if (isActionsLocked) {
-      playSound('error', game.settings.soundEnabled);
+  const handleInitiateAction = useCallback((actionType: StatActionType) => {
+    if (isActionsLockedRef.current) {
+      playSound('error', soundEnabledRef.current);
       return;
     }
-    playSound('click', game.settings.soundEnabled);
-    triggerHaptic('light', game.settings.vibrationEnabled);
+    playSound('click', soundEnabledRef.current);
+    triggerHaptic('light', vibrationEnabledRef.current);
 
     // Flow: primero se marca la acción y después el jugador que realiza la acción
     setPendingAction(actionType);
     setShowBenchInModal(false);
-  };
+  }, []);
 
   // Keyboard shortcuts: strictly keys '3' and '4' per user instruction
   // Key '3' -> Triple Metido (+3 puntos, '3PM')
@@ -2235,7 +2242,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
           : pendingActionDef?.label || 'Selecciona el jugador que realiza la acción';
 
         return (
-          <div className="fixed inset-0 z-50 bg-[#071228]/85 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain animate-in fade-in select-none">
+          <div className="fixed inset-0 z-50 bg-[#071228]/92 flex flex-col justify-end sm:justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain animate-in fade-in select-none">
             <div className={`bg-[#0B1C3D] border-2 rounded-2xl p-3 sm:p-4 pb-safe max-w-lg sm:max-w-xl md:max-w-2xl max-h-[92dvh] overflow-y-auto overscroll-contain w-full mx-auto my-auto shadow-2xl animate-in slide-in-from-bottom ${
               isFoulDrawn
                 ? 'border-emerald-500 space-y-2.5'
@@ -2464,7 +2471,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
 
       {/* 8b. MODAL / PROMPT: FALTA RECIBIDA CON CANASTA (2+1, 3+1 O SIN CANASTA) */}
       {pendingFdPlayer && (
-        <div className="fixed inset-0 z-50 bg-[#071228]/85 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain animate-in fade-in select-none">
+        <div className="fixed inset-0 z-50 bg-[#071228]/92 flex flex-col justify-end sm:justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain animate-in fade-in select-none">
           <div className="bg-[#0B1C3D] border-2 border-emerald-500 rounded-2xl p-4 max-w-md w-full max-h-[92dvh] overflow-y-auto overscroll-contain mx-auto my-auto shadow-2xl space-y-3 animate-in slide-in-from-bottom">
             <div className="flex items-center justify-between pb-2 border-b border-[#203a70]">
               <div className="flex items-center gap-2">
@@ -2608,7 +2615,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
 
       {/* 9. OPPONENT PLAYER SCOUTING MODAL */}
       {scoutingOppAction && (
-        <div className="fixed inset-0 z-50 bg-[#071228]/85 flex items-center justify-center p-3 backdrop-blur-sm overflow-y-auto overscroll-contain animate-in fade-in select-none">
+        <div className="fixed inset-0 z-50 bg-[#071228]/92 flex items-center justify-center p-3 overflow-y-auto overscroll-contain animate-in fade-in select-none">
           <div className="bg-[#0B1C3D] border-2 border-[#203a70] rounded-2xl p-4 max-w-sm w-full max-h-[92dvh] overflow-y-auto overscroll-contain my-auto shadow-2xl space-y-3">
             <div className="flex items-center justify-between border-b border-[#203a70] pb-2">
               <div className="flex items-center gap-2">
@@ -2695,7 +2702,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
 
       {/* 9. MODAL CERRAR PARTIDO Y GUARDAR EN BIBLIOTECA */}
       {showCloseConfirmModal && (
-        <div className="fixed inset-0 z-50 bg-[#071228]/85 backdrop-blur-sm flex items-center justify-center p-3 overflow-y-auto overscroll-contain animate-in fade-in select-none">
+        <div className="fixed inset-0 z-50 bg-[#071228]/92 flex items-center justify-center p-3 overflow-y-auto overscroll-contain animate-in fade-in select-none">
           <div className="bg-[#0B1C3D] border-2 border-red-500/80 rounded-2xl max-w-md w-full max-h-[92dvh] overflow-y-auto overscroll-contain my-auto p-5 shadow-2xl space-y-4">
             <div className="flex items-start gap-3">
               <div className="w-12 h-12 rounded-xl bg-red-950 border border-red-500/80 flex items-center justify-center shrink-0">
@@ -2884,7 +2891,7 @@ export const CourtBenchMode: React.FC<CourtBenchModeProps> = ({
 
       {/* MODAL ASISTENTE IA DE ROTACIONES POR FATIGA Y MINUTOS */}
       {showAISubHelperModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md overflow-y-auto overscroll-contain animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/90 overflow-y-auto overscroll-contain animate-in fade-in duration-200">
           <div className="w-full max-w-xl max-h-[92dvh] overflow-y-auto overscroll-contain my-auto rounded-3xl shadow-2xl">
             <SubstitutionAIHelper
               game={game}

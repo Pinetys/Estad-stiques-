@@ -6,7 +6,7 @@ interface CourtActionConsoleProps {
   isLandscape?: boolean;
 }
 
-export const CourtActionConsole: React.FC<CourtActionConsoleProps> = ({
+export const CourtActionConsole: React.FC<CourtActionConsoleProps> = React.memo(({
   onInitiateAction,
   isLandscape = false,
 }) => {
@@ -415,4 +415,4 @@ export const CourtActionConsole: React.FC<CourtActionConsoleProps> = ({
       </div>
     </div>
   );
-};
+});

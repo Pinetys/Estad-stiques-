@@ -1432,6 +1432,46 @@ export function getCuratedBrafaInfantilMatches(baseGame?: Game): Game[] {
   return [matchUbsa, matchBam, matchGaudi];
 }
 
+let cachedLibraryGames: Game[] | null = null;
+let pendingLibraryWriteTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingLibraryGamesToWrite: Game[] | null = null;
+let lastSafetyBackupWriteAt = 0;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === LIBRARY_STORAGE_KEY || e.key === TOMBSTONES_STORAGE_KEY) {
+      cachedLibraryGames = null;
+    }
+  });
+}
+
+function writeLibraryToLocalStorageSync(cleanGames: Game[], includeSafetyBackup: boolean): void {
+  try {
+    const serialized = JSON.stringify(cleanGames);
+    localStorage.setItem(LIBRARY_STORAGE_KEY, serialized);
+    localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+    const now = Date.now();
+    if (includeSafetyBackup || now - lastSafetyBackupWriteAt > 30000) {
+      localStorage.setItem('basketstats_matches_backup_safety', serialized);
+      lastSafetyBackupWriteAt = now;
+    }
+  } catch (e) {
+    console.error('Error saving games library to storage:', e);
+  }
+}
+
+export function flushPendingLibraryStorageWrite(): void {
+  if (pendingLibraryWriteTimer) {
+    clearTimeout(pendingLibraryWriteTimer);
+    pendingLibraryWriteTimer = null;
+  }
+  if (pendingLibraryGamesToWrite) {
+    const toWrite = pendingLibraryGamesToWrite;
+    pendingLibraryGamesToWrite = null;
+    writeLibraryToLocalStorageSync(toWrite, true);
+  }
+}
+
 export function getSavedGamesFromStorage(): Game[] {
   // If explicitly requested fresh slate (for new subscribers / clean shared links)
   if (typeof window !== 'undefined') {
@@ -1439,6 +1479,10 @@ export function getSavedGamesFromStorage(): Game[] {
     if (params.get('fresh') === '1' || params.get('clean') === '1') {
       return [];
     }
+  }
+
+  if (cachedLibraryGames !== null) {
+    return [...cachedLibraryGames];
   }
 
   const ensureSeniorMatchPresent = (list: Game[]): Game[] => {
@@ -1471,18 +1515,21 @@ export function getSavedGamesFromStorage(): Game[] {
     try {
       const raw = localStorage.getItem(LIBRARY_STORAGE_KEY);
       if (!raw) {
-        return ensureSeniorMatchPresent([]);
+        cachedLibraryGames = ensureSeniorMatchPresent([]);
+        return [...cachedLibraryGames];
       }
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         const tombstones = new Set(getDeletedTombstones());
         const clean = parsed.filter(g => isAllowedOfficialOrUserGame(g) && !tombstones.has(g.id));
-        return ensureSeniorMatchPresent(clean);
+        cachedLibraryGames = ensureSeniorMatchPresent(clean);
+        return [...cachedLibraryGames];
       }
     } catch {
       return [];
     }
-    return ensureSeniorMatchPresent([]);
+    cachedLibraryGames = ensureSeniorMatchPresent([]);
+    return [...cachedLibraryGames];
   }
 
   try {
@@ -1494,9 +1541,11 @@ export function getSavedGamesFromStorage(): Game[] {
         const curated = ensureSeniorMatchPresent(getCuratedBrafaInfantilMatches());
         localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(curated));
         localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
-        return curated;
+        cachedLibraryGames = curated;
+        return [...cachedLibraryGames];
       }
-      return ensureSeniorMatchPresent([]);
+      cachedLibraryGames = ensureSeniorMatchPresent([]);
+      return [...cachedLibraryGames];
     }
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -1506,9 +1555,11 @@ export function getSavedGamesFromStorage(): Game[] {
       if (cleanGames.length !== parsed.length) {
         localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(cleanGames));
       }
-      return ensureSeniorMatchPresent(cleanGames);
+      cachedLibraryGames = ensureSeniorMatchPresent(cleanGames);
+      return [...cachedLibraryGames];
     }
-    return ensureSeniorMatchPresent([]);
+    cachedLibraryGames = ensureSeniorMatchPresent([]);
+    return [...cachedLibraryGames];
   } catch (e) {
     console.error('Error loading games library from storage:', e);
     return [];
@@ -1530,18 +1581,52 @@ export function purgeAllGamesFromLibrary(): Game[] {
       } catch {}
     }
   });
+  if (pendingLibraryWriteTimer) {
+    clearTimeout(pendingLibraryWriteTimer);
+    pendingLibraryWriteTimer = null;
+  }
+  pendingLibraryGamesToWrite = null;
+  cachedLibraryGames = [];
   localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify([]));
   localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
   return [];
 }
 
-export function saveGamesToStorage(games: Game[]): void {
+export function saveGamesToStorage(
+  games: Game[],
+  options: { defer?: boolean; includeSafetyBackup?: boolean } = {}
+): void {
   try {
     const cleanGames = games.filter(g => !isDemoGame(g));
-    const serialized = JSON.stringify(cleanGames);
-    localStorage.setItem(LIBRARY_STORAGE_KEY, serialized);
-    localStorage.setItem('basketstats_matches_backup_safety', serialized);
-    localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
+    cachedLibraryGames = cleanGames;
+
+    if (options.defer && typeof window !== 'undefined') {
+      pendingLibraryGamesToWrite = cleanGames;
+      if (!pendingLibraryWriteTimer) {
+        pendingLibraryWriteTimer = setTimeout(() => {
+          pendingLibraryWriteTimer = null;
+          const toWrite = pendingLibraryGamesToWrite;
+          pendingLibraryGamesToWrite = null;
+          if (!toWrite) return;
+          const win = window as any;
+          if (typeof win.requestIdleCallback === 'function') {
+            win.requestIdleCallback(() => writeLibraryToLocalStorageSync(toWrite, Boolean(options.includeSafetyBackup)), {
+              timeout: 1500,
+            });
+          } else {
+            writeLibraryToLocalStorageSync(toWrite, Boolean(options.includeSafetyBackup));
+          }
+        }, 1200);
+      }
+      return;
+    }
+
+    if (pendingLibraryWriteTimer) {
+      clearTimeout(pendingLibraryWriteTimer);
+      pendingLibraryWriteTimer = null;
+    }
+    pendingLibraryGamesToWrite = null;
+    writeLibraryToLocalStorageSync(cleanGames, options.includeSafetyBackup !== false);
   } catch (e) {
     console.error('Error saving games library to storage:', e);
   }
@@ -1659,7 +1744,8 @@ export function upsertLibraryMatchSyncOnly(game: Game): void {
     } else {
       updated = [resolved, ...library];
     }
-    saveGamesToStorage(updated);
+    const isFinished = resolved.status === 'finished';
+    saveGamesToStorage(updated, { defer: !isFinished, includeSafetyBackup: isFinished });
     saveSnapshotToVault(resolved);
   } catch {}
 }
@@ -1757,7 +1843,8 @@ export function saveOrUpdateGameInLibrary(game: Game): Game[] {
   } else {
     updated = [gameToSave, ...library];
   }
-  saveGamesToStorage(updated);
+  const isFinished = gameToSave.status === 'finished';
+  saveGamesToStorage(updated, { defer: !isFinished, includeSafetyBackup: isFinished });
   saveSnapshotToVault(gameToSave);
 
   if (typeof window !== 'undefined') {
@@ -1768,7 +1855,7 @@ export function saveOrUpdateGameInLibrary(game: Game): Game[] {
     );
     import('../lib/syncEngine')
       .then(({ syncEngine }) => {
-        syncEngine.saveAndSyncMatch(gameToSave, { immediate: true });
+        syncEngine.saveAndSyncMatch(gameToSave, { immediate: true, skipLocalLibrarySave: true });
       })
       .catch(() => {
         syncMatchToCloud(gameToSave);
@@ -1842,12 +1929,7 @@ export function deleteGameFromLibrary(gameId: string): Game[] {
   const gameToDelete = library.find(g => g.id === gameId);
   const updated = library.filter(g => g.id !== gameId);
 
-  try {
-    localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(updated));
-    localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
-  } catch (e) {
-    console.error('Error saving games library to storage:', e);
-  }
+  saveGamesToStorage(updated, { defer: false, includeSafetyBackup: true });
 
   // Move to trash so it can be restored if needed
   if (gameToDelete) {
@@ -1917,6 +1999,12 @@ export function permanentlyDeleteFromTrash(gameId: string): Game[] {
 
 export function clearAllGamesFromLibrary(): Game[] {
   const library = getSavedGamesFromStorage();
+  if (pendingLibraryWriteTimer) {
+    clearTimeout(pendingLibraryWriteTimer);
+    pendingLibraryWriteTimer = null;
+  }
+  pendingLibraryGamesToWrite = null;
+  cachedLibraryGames = [];
   try {
     localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify([]));
     localStorage.setItem(LIBRARY_INITIALIZED_KEY, 'true');
@@ -2005,12 +2093,7 @@ export function mergeCloudMatches(cloudMatches: Game[]): Game[] {
   });
 
   const merged = Array.from(mergedMap.values()).filter(m => !isDemoGame(m));
-  try {
-    localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(merged));
-    localStorage.setItem('basketstats_matches_backup_safety', JSON.stringify(merged));
-  } catch (e) {
-    console.warn('Error persisting merged matches:', e);
-  }
+  saveGamesToStorage(merged, { defer: false, includeSafetyBackup: true });
   return merged;
 }
 

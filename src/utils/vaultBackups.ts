@@ -18,12 +18,56 @@ export interface GameSnapshot {
 const VAULT_STORAGE_KEY = 'basketstats_game_snapshots_vault_v1';
 const MAX_SNAPSHOTS = 40;
 
+let cachedVaultSnapshots: GameSnapshot[] | null = null;
+let pendingVaultWriteTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingVaultToWrite: GameSnapshot[] | null = null;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (!e.key || e.key === VAULT_STORAGE_KEY) {
+      cachedVaultSnapshots = null;
+    }
+  });
+}
+
+function cloneGameFast(game: Game): Game {
+  try {
+    if (typeof structuredClone === 'function') {
+      return structuredClone(game);
+    }
+  } catch {}
+  return JSON.parse(JSON.stringify(game));
+}
+
+export function flushPendingVaultWrite(): void {
+  if (pendingVaultWriteTimer) {
+    clearTimeout(pendingVaultWriteTimer);
+    pendingVaultWriteTimer = null;
+  }
+  if (pendingVaultToWrite) {
+    const toWrite = pendingVaultToWrite;
+    pendingVaultToWrite = null;
+    try {
+      localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(toWrite));
+    } catch (e) {
+      console.warn('Failed to flush vault snapshots:', e);
+    }
+  }
+}
+
 export function getVaultSnapshots(): GameSnapshot[] {
+  if (cachedVaultSnapshots !== null) {
+    return [...cachedVaultSnapshots];
+  }
   try {
     const raw = localStorage.getItem(VAULT_STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      cachedVaultSnapshots = [];
+      return [];
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    cachedVaultSnapshots = Array.isArray(parsed) ? parsed : [];
+    return [...cachedVaultSnapshots];
   } catch (e) {
     console.warn('Error reading vault snapshots:', e);
     return [];
@@ -39,17 +83,21 @@ export function saveSnapshotToVault(game: Game): void {
 
   try {
     const snapshots = getVaultSnapshots();
-    const existingIndex = snapshots.findIndex(
-      s => s.gameId === game.id && Math.abs(s.timestamp - Date.now()) < 60000 && s.eventsCount === game.events.length
-    );
+    const now = Date.now();
+    const isFinished = game.status === 'finished';
 
-    // If identical snapshot within 1 minute, skip
-    if (existingIndex !== -1) return;
+    // Throttle live snapshots to at most once every 30s per match (unless match just finished)
+    if (!isFinished) {
+      const recentSnap = snapshots.find(
+        s => s.gameId === game.id && Math.abs(now - s.timestamp) < 30000
+      );
+      if (recentSnap) return;
+    }
 
     const newSnapshot: GameSnapshot = {
-      id: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `snap-${now}-${Math.random().toString(36).slice(2, 6)}`,
       gameId: game.id,
-      timestamp: Date.now(),
+      timestamp: now,
       dateFormatted: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' ' + (game.date || ''),
       homeTeamName: game.homeTeamName || 'Local',
       awayTeamName: game.awayTeamName || 'Rival',
@@ -58,10 +106,42 @@ export function saveSnapshotToVault(game: Game): void {
       awayScore: game.awayScore || 0,
       eventsCount: game.events?.length || 0,
       status: game.status || 'live',
-      gameData: JSON.parse(JSON.stringify(game)),
+      gameData: cloneGameFast(game),
     };
 
     const updated = [newSnapshot, ...snapshots.filter(s => s.gameId !== game.id || s.eventsCount !== game.events.length)].slice(0, MAX_SNAPSHOTS);
+    cachedVaultSnapshots = updated;
+
+    if (!isFinished && typeof window !== 'undefined') {
+      pendingVaultToWrite = updated;
+      if (!pendingVaultWriteTimer) {
+        pendingVaultWriteTimer = setTimeout(() => {
+          pendingVaultWriteTimer = null;
+          const toWrite = pendingVaultToWrite;
+          pendingVaultToWrite = null;
+          if (!toWrite) return;
+          const win = window as any;
+          if (typeof win.requestIdleCallback === 'function') {
+            win.requestIdleCallback(() => {
+              try {
+                localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(toWrite));
+              } catch {}
+            }, { timeout: 2000 });
+          } else {
+            try {
+              localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(toWrite));
+            } catch {}
+          }
+        }, 1500);
+      }
+      return;
+    }
+
+    if (pendingVaultWriteTimer) {
+      clearTimeout(pendingVaultWriteTimer);
+      pendingVaultWriteTimer = null;
+    }
+    pendingVaultToWrite = null;
     localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(updated));
   } catch (e) {
     console.warn('Failed to save snapshot to vault:', e);

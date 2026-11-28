@@ -61,14 +61,39 @@ export const CourtPlayersBar: React.FC<CourtPlayersBarProps> = ({
     return benchPlayers.filter(p => isPlayerLowMinutes(p, teamStats));
   }, [benchPlayers, teamStats]);
 
-  // Memoize player statistics so they are computed ONLY when game.events or player IDs change
-  const playerStatsMap = useMemo(() => {
+  // Memoize event-derived statistics ONLY when game.events or roster IDs change (skip scanning events on 1s clock ticks)
+  const playerIdsKey = game.players.map(p => p.id).join(',');
+  const baseEventStatsMap = useMemo(() => {
     const map = new Map<string, ReturnType<typeof calculatePlayerStats>>();
     game.players.forEach(p => {
       map.set(p.id, calculatePlayerStats(p, game.events));
     });
     return map;
-  }, [game.players, game.events]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game.events, playerIdsKey]);
+
+  const playerStatsMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculatePlayerStats>>();
+    game.players.forEach(p => {
+      const base = baseEventStatsMap.get(p.id);
+      if (!base) {
+        map.set(p.id, calculatePlayerStats(p, game.events));
+        return;
+      }
+      const secondsPlayed = p.minutesPlayedSeconds || 0;
+      if (base.secondsPlayed === secondsPlayed) {
+        map.set(p.id, base);
+      } else {
+        map.set(p.id, {
+          ...base,
+          player: p,
+          secondsPlayed,
+          minutesPlayedFormatted: formatMinutesPlayed(secondsPlayed),
+        });
+      }
+    });
+    return map;
+  }, [game.players, baseEventStatsMap]);
 
   // Touch and pointer swipe gesture handlers (Deslizar el dedo encima)
   const handleTouchStart = (e: React.TouchEvent) => {
